@@ -20,6 +20,7 @@ clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
 ipnet = { version = "2.11", features = ["serde"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 socket2 = "0.6"
 tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time", "io-util", "io-std", "process"] }
 toml = "0.9"
@@ -31,3 +32,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 strip = "symbols"
 lto = "thin"
 codegen-units = 1
+
+[workspace]
+members = [".", "web-socat", "socat-helper"]
+resolver = "3"

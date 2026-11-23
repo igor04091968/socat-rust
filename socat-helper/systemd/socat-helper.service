@@ -1,0 +1,32 @@
+[Unit]
+Description=Помощник systemd для веб-панели socat-rust
+Documentation=file:///usr/share/doc/web-socat/README_RU.md
+After=network.target
+Before=web-socat.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/socat-helper
+Group=web-socat
+RuntimeDirectory=socat-helper
+RuntimeDirectoryMode=0750
+StateDirectory=web-socat
+StateDirectoryMode=0750
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/run/socat-helper /var/lib/web-socat /etc/socat-rust
+Restart=on-failure
+RestartSec=2s
+
+[Install]
+WantedBy=multi-user.target

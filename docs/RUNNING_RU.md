@@ -74,6 +74,29 @@ connect_timeout_seconds = 10
 verbose_payload_logging = false
 ```
 
+## Локальная статистика
+
+При старте relay под root создаёт каталог `/run/socat-rust` с правами `1777` и
+открывает сокет `/run/socat-rust/<имя>.sock`. На каждое подключение к сокету
+отдаётся один JSON-снимок: активные и суммарные соединения, результат последней
+попытки, причина ошибки и время снимка. Содержимое трафика не передаётся.
+Сокет доступен на чтение всем локальным пользователям и нужен панели web-socat.
+Если каталог создать нельзя, relay продолжает работу без статистики.
+
+Панель web-socat управляет службами через помощник `socat-helper`. Помощник
+работает от root, слушает `/run/socat-helper/control.sock` с правами `0660` и
+группой `web-socat`, принимает только имя профиля из `relays.toml` и действие
+`start`, `stop` или `restart`. Журнал действий пишется в
+`/var/lib/web-socat/history.jsonl`. Панель подключается к сокету от
+непривилегированного пользователя, поэтому сам помощник не требует прав
+панели и наоборот. Роль admin может менять TCP-поля профиля: помощник делает
+резервную копию в `/var/lib/web-socat/backups`, проверяет файл через
+`socat-rust config-check` и при сбое запуска возвращает копию. Сертификаты и
+ключи для TLS должны быть читаемы пользователю `web-socat` (каталог
+`/etc/socat-rust/tls`, файлы `root:web-socat` 0640). Поэтому в
+юните помощника `/etc/socat-rust` указан в `ReadWritePaths`, а не в
+`ReadOnlyPaths`, иначе запись упирается в `Read-only file system`.
+
 `2450100` — пример выделенного ненулевого UID. При старте от root процесс
 подготавливает лог и lock-файл, затем устанавливает числовые UID и GID,
 оба равные `uid`, и очищает дополнительные группы. Указанное имя пользователя
@@ -362,6 +385,8 @@ tar -xzf source.tar.gz
 cd socat-rust-0.1.21
 sudo install -m 0644 systemd/socat-rust.slice /etc/systemd/system/
 sudo install -m 0644 systemd/socat-rust@.service /etc/systemd/system/
+sudo install -m 0644 systemd/socat-rust-tmpfiles.conf /usr/lib/tmpfiles.d/socat-rust.conf
+sudo systemd-tmpfiles --create /usr/lib/tmpfiles.d/socat-rust.conf
 sudo install -d -m 0755 /usr/local/share/doc/socat-connectors
 sudo install -m 0644 docs/ASTRA_CONNECTORS.md /usr/local/share/doc/socat-connectors/README.md
 sudo systemctl daemon-reload
@@ -391,6 +416,10 @@ relay на том же адресе и порту.
 `socat-rust-<name>.service`, другим путём бинарника и запуском от UID через
 systemd. Она не взаимозаменяема с приведённым шаблоном `@`. Для неё также установите
 `systemd/socat-rust.slice`, чтобы сгенерированные процессы попали в общий cgroup.
+Генератор больше не задаёт `RuntimeDirectory`: общий `/run/socat-rust` с правами
+`1777` создаёт `systemd/socat-rust-tmpfiles.conf`, иначе второй профиль с другим
+UID не смог бы писать в каталог. Установите этот файл и выполните
+`systemd-tmpfiles --create` до запуска профилей.
 
 ## Группа банковских коннекторов
 

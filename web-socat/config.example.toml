@@ -1,0 +1,34 @@
+# Пример конфигурации web-socat.
+# Скопируйте в /etc/web-socat/config.toml, права 0640, владелец root:web-socat.
+
+listen = "0.0.0.0:8443"
+relays_config = "/etc/socat-rust/relays.toml"
+stats_dir = "/run/socat-rust"
+tls_certificate = "/etc/web-socat/tls/cert.pem"
+tls_private_key = "/etc/web-socat/tls/key.pem"
+
+# Время жизни сессии и порог устаревания данных (секунды).
+session_hours = 8
+stale_seconds = 30
+command_timeout_ms = 2000
+
+# Помощник systemd и журнал действий.
+helper_socket = "/run/socat-helper/control.sock"
+history_file = "/var/lib/web-socat/history.jsonl"
+history_limit = 200
+
+# Пароль задаётся хешем: web-socat hash-password
+[[user]]
+name = "observer"
+role = "observer"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$ЗАМЕНИТЕ$ЗАМЕНИТЕ"
+
+[[user]]
+name = "operator"
+role = "operator"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$ЗАМЕНИТЕ$ЗАМЕНИТЕ"
+
+[[user]]
+name = "admin"
+role = "admin"
+password_hash = "$argon2id$v=19$m=19456,t=2,p=1$ЗАМЕНИТЕ$ЗАМЕНИТЕ"

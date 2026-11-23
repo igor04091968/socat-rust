@@ -8,6 +8,7 @@ mod framing;
 mod pki;
 mod resources;
 mod session;
+mod stats;
 mod transport;
 
 use std::{
@@ -25,7 +26,6 @@ use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand};
 use ipnet::IpNet;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::{TcpSocket, TcpStream};
 #[cfg(test)]
 use tokio::time::timeout;
@@ -785,6 +785,9 @@ fn async_main(cli: Cli) -> Result<()> {
         .find(|item| item.name == relay_name)
         .with_context(|| format!("профиль relay не найден: {relay_name}"))?;
     prepare_log_file(&relay)?;
+    #[cfg(not(feature = "legacy-kernel"))]
+    stats::ensure_directory(&stats::default_directory())
+        .context("подготовить каталог статистики")?;
     let _daemon_guard = daemonize(&relay, cli.daemon)?;
     // Один процесс = один relay = один UID. Это обязательная схема для
     // firewall-правил, которые различают трафик банкоматов по UID процесса.
@@ -831,6 +834,9 @@ fn legacy_main(cli: Cli) -> Result<()> {
         .find(|item| item.name == name)
         .with_context(|| format!("профиль relay не найден: {name}"))?;
     prepare_log_file(&relay)?;
+    #[cfg(not(feature = "legacy-kernel"))]
+    stats::ensure_directory(&stats::default_directory())
+        .context("подготовить каталог статистики")?;
     let _daemon_guard = daemonize(&relay, cli.daemon)?;
     // Legacy-бинарь для CentOS 5 также запускается отдельным процессом на
     // каждый профиль. Стартуем от root, после чего безвозвратно переходим
@@ -1074,11 +1080,11 @@ fn legacy_copy(
     }
 }
 
-struct ActiveConnection(Arc<AtomicUsize>);
+struct ActiveConnection(Arc<stats::Stats>);
 
 impl Drop for ActiveConnection {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.on_release();
     }
 }
 
@@ -1127,7 +1133,19 @@ async fn run_relay(relay: RelayConfig) -> Result<()> {
     let listener = socket
         .listen(relay.backlog)
         .with_context(|| format!("запустить прослушивание {}", relay.listen))?;
-    let active = Arc::new(AtomicUsize::new(0));
+    let active = Arc::new(stats::Stats::new(
+        &relay.name,
+        &relay.listen,
+        &relay.target()?,
+        relay.max_connections,
+    ));
+    let stats_directory = stats::default_directory();
+    if let Err(error) = stats::ensure_directory(&stats_directory) {
+        warn!(%error, "локальная статистика отключена");
+    } else {
+        let path = stats::socket_path(&stats_directory, &relay.name);
+        tokio::spawn(stats::serve(Arc::clone(&active), path));
+    }
     let mut cpu_controller = resources::CpuPressureController::default();
     let mut resource_budget = resources::snapshot(relay.max_connections, 0, &relay.resources);
     let initial_cpu_pressure = resources::cpu_pressure_percent();
@@ -1167,7 +1185,7 @@ async fn run_relay(relay: RelayConfig) -> Result<()> {
     loop {
         while connections.try_join_next().is_some() {}
         if resource_budget.effective_connections == 0
-            || active.load(Ordering::Acquire) >= resource_budget.effective_connections
+            || active.active() >= resource_budget.effective_connections
         {
             tokio::select! {
                 _ = &mut shutdown => break,
@@ -1176,7 +1194,7 @@ async fn run_relay(relay: RelayConfig) -> Result<()> {
                     continue;
                 }
                 _ = resource_refresh.tick() => {
-                    resource_budget = refresh_resource_budget(&relay, active.load(Ordering::Acquire), resource_budget, &mut cpu_controller);
+                    resource_budget = refresh_resource_budget(&relay, active.active(), resource_budget, &mut cpu_controller);
                     continue;
                 }
             }
@@ -1188,7 +1206,7 @@ async fn run_relay(relay: RelayConfig) -> Result<()> {
                 continue;
             }
             _ = resource_refresh.tick() => {
-                resource_budget = refresh_resource_budget(&relay, active.load(Ordering::Acquire), resource_budget, &mut cpu_controller);
+                resource_budget = refresh_resource_budget(&relay, active.active(), resource_budget, &mut cpu_controller);
                 continue;
             }
             accepted = listener.accept() => accepted.context("принять клиентское соединение")?,
@@ -1200,20 +1218,21 @@ async fn run_relay(relay: RelayConfig) -> Result<()> {
             drop(client);
             continue;
         }
-        if active.load(Ordering::Acquire) >= resource_budget.effective_connections {
+        if active.active() >= resource_budget.effective_connections {
             warn!(relay = %relay.name, peer = %peer, "клиент отклонён: достигнут текущий ресурсный лимит");
             drop(client);
             continue;
         }
-        active.fetch_add(1, Ordering::AcqRel);
+        active.on_accept();
         let active_guard = ActiveConnection(Arc::clone(&active));
         let profile = relay.clone();
         let tls_runtime = tls_runtime.clone();
         let monitor = monitor.clone();
+        let stats = Arc::clone(&active);
         connections.spawn(async move {
             let _active_guard = active_guard;
             let result =
-                handle_connection(profile, client, peer, monitor.clone(), tls_runtime).await;
+                handle_connection(profile, client, peer, monitor.clone(), tls_runtime, stats).await;
             monitor.session(result.is_ok());
             if let Err(error) = result {
                 warn!(peer = %peer, error = %error, "соединение relay завершилось с ошибкой");
@@ -1253,12 +1272,28 @@ async fn handle_connection(
     peer: std::net::SocketAddr,
     monitor: Arc<advice::Monitor>,
     tls_runtime: Arc<transport::Runtime>,
+    stats: Arc<stats::Stats>,
 ) -> Result<()> {
     endpoint::tcp::configure_keepalive(&client, &relay.client_keepalive)?;
     info!(relay = %relay.name, peer = %peer, "клиент подключён");
     // TLS и mTLS завершаются до запуска процесса и подключения к upstream.
-    let client = tls_runtime.accept(client).await?;
-    let session = endpoint::open(&relay, &monitor, &tls_runtime).await?;
+    let client = match tls_runtime.accept(client).await {
+        Ok(client) => client,
+        Err(error) => {
+            stats.on_result(false, Some(&format!("TLS: {error}")));
+            return Err(error);
+        }
+    };
+    let session = match endpoint::open(&relay, &monitor, &tls_runtime).await {
+        Ok(session) => {
+            stats.on_result(true, None);
+            session
+        }
+        Err(error) => {
+            stats.on_result(false, Some(&format!("назначение: {error}")));
+            return Err(error);
+        }
+    };
     session.run(client, &relay, peer).await?;
     info!(relay = %relay.name, peer = %peer, "соединение relay закрыто");
     Ok(())
@@ -1364,6 +1399,7 @@ upstream = "127.0.0.1:12346""#,
             "127.0.0.1:12345".parse().unwrap(),
             Arc::new(advice::Monitor::new(advice::Config::default())),
             tls_runtime,
+            Arc::new(stats::Stats::new("eof-test", "127.0.0.1:0", "upstream", 1)),
         ));
         let (mut upstream_peer, _) = timeout(Duration::from_secs(2), upstream_listener.accept())
             .await
