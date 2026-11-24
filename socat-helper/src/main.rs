@@ -48,6 +48,8 @@ struct Request {
     settings: Option<Settings>,
     #[serde(default)]
     port: Option<u16>,
+    #[serde(default)]
+    lines: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -202,6 +204,8 @@ struct ConfigFile {
 #[derive(Deserialize)]
 struct RelayName {
     name: String,
+    #[serde(default)]
+    log_file: Option<String>,
 }
 
 struct Helper {
@@ -219,12 +223,16 @@ impl Helper {
         }
     }
 
-    fn known_relays(&self) -> Result<Vec<String>> {
+    fn relays(&self) -> Result<Vec<RelayName>> {
         let text = std::fs::read_to_string(&self.args.config)
             .with_context(|| format!("прочитать {}", self.args.config.display()))?;
         let config: ConfigFile = toml::from_str(&text)
             .with_context(|| format!("разобрать {}", self.args.config.display()))?;
-        Ok(config.relay.into_iter().map(|relay| relay.name).collect())
+        Ok(config.relay)
+    }
+
+    fn known_relays(&self) -> Result<Vec<String>> {
+        Ok(self.relays()?.into_iter().map(|relay| relay.name).collect())
     }
 
     async fn relay_lock(&self, relay: &str) -> Arc<Mutex<()>> {
@@ -234,7 +242,10 @@ impl Helper {
 
     async fn handle(&self, request: Request) -> Response {
         let action = request.action.as_str();
-        if !matches!(action, "start" | "stop" | "restart" | "save" | "port") {
+        if !matches!(
+            action,
+            "start" | "stop" | "restart" | "save" | "port" | "log"
+        ) {
             return Response {
                 ok: false,
                 message: format!("неизвестное действие: {action}"),
@@ -259,6 +270,10 @@ impl Helper {
             }
         }
 
+        if action == "log" {
+            return self.log(&request).await;
+        }
+
         let lock = self.relay_lock(&request.relay).await;
         let Ok(_guard) = lock.try_lock() else {
             return Response {
@@ -274,7 +289,6 @@ impl Helper {
         if action == "port" {
             return self.port(&request).await;
         }
-
         let unit = format!("{}{}.service", self.args.unit_prefix, request.relay);
         let (ok, message) = match self.systemctl(action, &unit).await {
             Ok(()) => (true, format!("{action}: выполнено")),
@@ -338,6 +352,42 @@ impl Helper {
             }
         };
         self.commit(request, backup, edited).await
+    }
+
+    async fn log(&self, request: &Request) -> Response {
+        let path = match self.relays() {
+            Ok(relays) => relays
+                .into_iter()
+                .find(|relay| relay.name == request.relay)
+                .and_then(|relay| relay.log_file),
+            Err(error) => {
+                return Response {
+                    ok: false,
+                    message: format!("{error:#}"),
+                    state: String::new(),
+                };
+            }
+        };
+        let Some(path) = path else {
+            return Response {
+                ok: false,
+                message: "у профиля нет файла журнала".into(),
+                state: String::new(),
+            };
+        };
+        let lines = request.lines.unwrap_or(200).clamp(1, 2000);
+        match tail(Path::new(&path), lines).await {
+            Ok(text) => Response {
+                ok: true,
+                message: format!("{path}\n{text}"),
+                state: String::new(),
+            },
+            Err(error) => Response {
+                ok: false,
+                message: format!("{error:#}"),
+                state: String::new(),
+            },
+        }
     }
 
     async fn port(&self, request: &Request) -> Response {
@@ -705,6 +755,35 @@ async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
     let _ = write.flush().await;
 }
 
+async fn tail(path: &Path, lines: usize) -> Result<String> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("открыть {}", path.display()))?;
+    let len = file
+        .metadata()
+        .await
+        .with_context(|| format!("размер {}", path.display()))?
+        .len();
+    let window = (lines as u64 * 512).clamp(4096, 262_144).min(len);
+    file.seek(std::io::SeekFrom::Start(len - window))
+        .await
+        .with_context(|| format!("позиция в {}", path.display()))?;
+    let mut buffer = Vec::with_capacity(window as usize);
+    file.read_to_end(&mut buffer)
+        .await
+        .with_context(|| format!("прочитать {}", path.display()))?;
+    let text = String::from_utf8_lossy(&buffer);
+    let mut selected: Vec<&str> = text.lines().collect();
+    if window < len && selected.len() > 1 {
+        selected.remove(0);
+    }
+    if selected.len() > lines {
+        selected.drain(..selected.len() - lines);
+    }
+    Ok(selected.join("\n"))
+}
+
 fn sha256_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
@@ -864,6 +943,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tail_returns_last_lines() {
+        let path = std::env::temp_dir().join(format!("sh-tail-{}", std::process::id()));
+        let body: String = (1..=500).map(|n| format!("line {n}\n")).collect();
+        std::fs::write(&path, body).unwrap();
+        let text = tail(&path, 3).await.unwrap();
+        assert_eq!(text, "line 498\nline 499\nline 500");
+        let all = tail(&path, 2000).await.unwrap();
+        assert!(all.starts_with("line 1\n"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn lists_known_relays() {
         let (helper, config) = helper();
         assert_eq!(helper.known_relays().unwrap(), vec!["alpha".to_owned()]);
@@ -881,6 +972,7 @@ mod tests {
                 revision: String::new(),
                 settings: None,
                 port: None,
+                lines: None,
             })
             .await;
         assert!(!response.ok);
@@ -899,6 +991,7 @@ mod tests {
                 revision: String::new(),
                 settings: None,
                 port: None,
+                lines: None,
             })
             .await;
         assert!(!response.ok);
@@ -1075,6 +1168,7 @@ mod tests {
                 revision: "deadbeef".into(),
                 settings: Some(settings()),
                 port: None,
+                lines: None,
             })
             .await;
         assert!(!response.ok);
@@ -1093,6 +1187,7 @@ mod tests {
                 revision: String::new(),
                 settings: None,
                 port: None,
+                lines: None,
             })
             .await;
         assert!(!response.ok);
@@ -1112,6 +1207,7 @@ mod tests {
                 revision: String::new(),
                 settings: None,
                 port: None,
+                lines: None,
             })
             .await;
         assert!(!response.ok);

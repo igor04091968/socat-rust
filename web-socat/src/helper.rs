@@ -16,6 +16,8 @@ struct Request<'a> {
     settings: Option<&'a Settings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lines: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -87,6 +89,7 @@ pub async fn control(
             revision: None,
             settings: None,
             port: None,
+            lines: None,
         },
         timeout,
     )
@@ -110,6 +113,7 @@ pub async fn save(
             revision: Some(revision),
             settings: Some(settings),
             port: None,
+            lines: None,
         },
         timeout,
     )
@@ -133,6 +137,30 @@ pub async fn set_port(
             revision: Some(revision),
             settings: None,
             port: Some(port),
+            lines: None,
+        },
+        timeout,
+    )
+    .await
+}
+
+pub async fn log(
+    socket: &Path,
+    relay: &str,
+    user: &str,
+    lines: usize,
+    timeout: Duration,
+) -> Result<Answer> {
+    send(
+        socket,
+        &Request {
+            action: "log",
+            relay,
+            user,
+            revision: None,
+            settings: None,
+            port: None,
+            lines: Some(lines),
         },
         timeout,
     )

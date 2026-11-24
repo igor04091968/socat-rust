@@ -29,6 +29,7 @@ pub fn router(app: Shared) -> Router {
         .route("/port", post(port))
         .route("/edit/{name}", get(edit_form))
         .route("/save", post(save))
+        .route("/log/{name}", get(log_view))
         .route("/history", get(history))
         .route("/healthz", get(healthz))
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -151,7 +152,24 @@ form.edit legend { font-weight:600; font-size:13px; padding:0 6px; }
 form.edit select { width:100%; padding:7px; border:1px solid #d0d7de; border-radius:6px; font:inherit; }
 form.edit .hint.bad { color:var(--bad); }
 form.edit .hint.warn { color:#9a6700; }
+pre.log { background:#fff; border:1px solid #d0d7de; border-radius:8px; padding:12px; overflow:auto; font:12px/1.4 ui-monospace, monospace; max-height:70vh; }
+form.logbar { display:flex; align-items:center; gap:12px; margin:0 0 12px; font-size:13px; }
+form.logbar select, form.logbar button { padding:3px 7px; border:1px solid #d0d7de; border-radius:6px; font:inherit; font-size:13px; }
+form.logbar button { background:#f6f8fa; cursor:pointer; }
 "#;
+
+fn page_refresh(title: &str, body: &str, seconds: &str) -> Html<String> {
+    let meta = if seconds == "0" {
+        String::new()
+    } else {
+        format!("<meta http-equiv=\"refresh\" content=\"{seconds}\">")
+    };
+    Html(format!(
+        "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">{meta}\
+<title>{title}</title><style>{STYLE}</style></head><body>{body}</body></html>"
+    ))
+}
 
 fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
@@ -268,25 +286,29 @@ fn row(view: &RelayView, role: Role, revision: Option<&str>) -> String {
     } else {
         ""
     };
-    let actions = if role.at_least(Role::Operator) {
-        let active = view.active.unwrap_or(0);
-        let confirm = format!(
-            "onsubmit=\"return confirm(&quot;Профиль {name}: активных соединений {active}. Продолжить?&quot;)\"",
-            name = escape(&view.name)
+    let actions = {
+        let mut cell = format!(
+            "<a class=\"edit\" href=\"/log/{}\">Журнал</a>",
+            encode(&view.name)
         );
-        let button = |action: &str, label: &str, class: &str| {
-            format!(
-                "<form method=\"post\" action=\"/action\" {confirm}>\
+        if role.at_least(Role::Operator) {
+            let active = view.active.unwrap_or(0);
+            let confirm = format!(
+                "onsubmit=\"return confirm(&quot;Профиль {name}: активных соединений {active}. Продолжить?&quot;)\"",
+                name = escape(&view.name)
+            );
+            let button = |action: &str, label: &str, class: &str| {
+                format!(
+                    "<form method=\"post\" action=\"/action\" {confirm}>\
 <input type=\"hidden\" name=\"relay\" value=\"{name}\">\
 <input type=\"hidden\" name=\"action\" value=\"{action}\">\
 <button type=\"submit\" class=\"{class}\">{label}</button></form>",
-                name = escape(&view.name),
-            )
-        };
-        let mut cell = String::new();
-        if let Some(revision) = revision {
-            let port = view.listen.rsplit(':').next().unwrap_or_default();
-            cell.push_str(&format!(
+                    name = escape(&view.name),
+                )
+            };
+            if let Some(revision) = revision {
+                let port = view.listen.rsplit(':').next().unwrap_or_default();
+                cell.push_str(&format!(
                 "<form method=\"post\" action=\"/port\" class=\"port\">\
 <input type=\"hidden\" name=\"relay\" value=\"{name}\">\
 <input type=\"hidden\" name=\"revision\" value=\"{revision}\">\
@@ -296,22 +318,21 @@ fn row(view: &RelayView, role: Role, revision: Option<&str>) -> String {
                 revision = escape(revision),
                 port = escape(port),
             ));
-        }
-        if role.at_least(Role::Admin) {
-            cell.push_str(&format!(
-                "<a class=\"edit\" href=\"/edit/{}\">Изменить</a>",
-                encode(&view.name)
-            ));
-        }
-        if view.service == Service::Running {
-            cell.push_str(&button("restart", "Перезапустить", ""));
-            cell.push_str(&button("stop", "Остановить", "stop"));
-        } else {
-            cell.push_str(&button("start", "Запустить", ""));
+            }
+            if role.at_least(Role::Admin) {
+                cell.push_str(&format!(
+                    "<a class=\"edit\" href=\"/edit/{}\">Изменить</a>",
+                    encode(&view.name)
+                ));
+            }
+            if view.service == Service::Running {
+                cell.push_str(&button("restart", "Перезапустить", ""));
+                cell.push_str(&button("stop", "Остановить", "stop"));
+            } else {
+                cell.push_str(&button("start", "Запустить", ""));
+            }
         }
         format!("<td class=\"actions\">{cell}</td>")
-    } else {
-        String::new()
     };
     format!(
         "<tr>\
@@ -407,11 +428,7 @@ async fn index(
             .iter()
             .map(|view| row(view, session.role, revision.as_deref()))
             .collect();
-        let actions_header = if session.role.at_least(Role::Operator) {
-            "<th>Действия</th>"
-        } else {
-            ""
-        };
+        let actions_header = "<th>Действия</th>";
         format!(
             "<table><thead><tr><th>Профиль</th><th>Назначение</th><th>Служба</th>\
 <th>Порт</th><th>Соединения активные / всего</th><th>Последнее соединение</th>\
@@ -652,6 +669,92 @@ async fn history(State(app): State<Shared>, headers: HeaderMap) -> Response {
     .into_response()
 }
 
+#[derive(Deserialize)]
+struct LogQuery {
+    lines: Option<usize>,
+    live: Option<u8>,
+}
+
+async fn log_view(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    Query(query): Query<LogQuery>,
+) -> Response {
+    let session = match auth::require(&app.sessions, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if let Err(response) = relay_or_redirect(&app, &name) {
+        return response;
+    }
+    let lines = query.lines.unwrap_or(200).clamp(1, 2000);
+    let live = query.live.unwrap_or(0) > 0;
+    let answer = helper::log(
+        &app.config.helper_socket,
+        &name,
+        &session.user,
+        lines,
+        Duration::from_millis(app.config.command_timeout_ms),
+    )
+    .await;
+    let (path, text) = match answer {
+        Ok(answer) if answer.ok => {
+            let mut parts = answer.message.splitn(2, '\n');
+            let path = parts.next().unwrap_or_default().to_owned();
+            let text = parts.next().unwrap_or_default().to_owned();
+            (path, text)
+        }
+        Ok(answer) => (
+            String::new(),
+            format!("Журнал не прочитан: {}", answer.message),
+        ),
+        Err(error) => (String::new(), format!("Журнал не прочитан: {error:#}")),
+    };
+    let body = if text.is_empty() {
+        "<p class=\"empty\">Записей пока нет.</p>".to_owned()
+    } else {
+        format!("<pre class=\"log\">{}</pre>", escape(&text))
+    };
+    let refresh = if live { "5" } else { "0" };
+    let live_label = if live { "выкл" } else { "вкл" };
+    let live_value = if live { "0" } else { "1" };
+    let mut choices = vec![50usize, 200, 500, 2000];
+    if !choices.contains(&lines) {
+        choices.push(lines);
+        choices.sort_unstable();
+    }
+    let options: String = choices
+        .iter()
+        .map(|value| {
+            format!(
+                "<option value=\"{value}\"{}>{value}</option>",
+                if *value == lines { " selected" } else { "" }
+            )
+        })
+        .collect();
+    page_refresh(
+        &format!("Журнал {}", name),
+        &format!(
+            "<header><h1>Журнал {name}</h1><a class=\"who\" href=\"/\">Состояние</a>\
+<span class=\"spacer\"></span><span class=\"who\">{user} · {role}</span></header>\
+<main><form method=\"get\" action=\"/log/{encoded}\" class=\"logbar\">\
+<label>Строк <select name=\"lines\" onchange=\"this.form.submit()\">{options}</select></label>\
+<input type=\"hidden\" name=\"live\" value=\"{live_value}\">\
+<button type=\"submit\">Обновить</button>\
+<a href=\"/log/{encoded}?lines={lines}&live={live_value}\">Автообновление {live_label}</a>\
+<span class=\"mono muted\">{path}</span></form>{body}</main>",
+            name = escape(&name),
+            encoded = encode(&name),
+            user = escape(&session.user),
+            role = session.role.as_str(),
+            path = escape(&path),
+        ),
+        refresh,
+    )
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -690,6 +793,39 @@ mod tests {
             &headers(Some("https://panel:8443"), Some("panel:8443")),
             &"/".parse().unwrap()
         ));
+    }
+
+    fn view() -> RelayView {
+        RelayView {
+            name: "t0".into(),
+            listen: "127.0.0.1:18080".into(),
+            target: "127.0.0.1:18081".into(),
+            service: Service::Running,
+            port_open: Some(true),
+            active: Some(0),
+            total: Some(0),
+            destination: state::Destination::NoData,
+            stale: false,
+            inbound_tls: None,
+            outbound_tls: None,
+            max_connections: Some(1),
+            cert_note: None,
+        }
+    }
+
+    #[test]
+    fn observer_sees_log_link() {
+        let html = row(&view(), Role::Observer, None);
+        assert!(html.contains("href=\"/log/t0\""));
+        assert!(!html.contains("action=\"/action\""));
+    }
+
+    #[test]
+    fn operator_sees_log_and_controls() {
+        let html = row(&view(), Role::Operator, Some("rev"));
+        assert!(html.contains("href=\"/log/t0\""));
+        assert!(html.contains("action=\"/port\""));
+        assert!(html.contains("action=\"/action\""));
     }
 
     #[test]
