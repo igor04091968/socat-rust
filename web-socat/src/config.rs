@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use ipnet::IpNet;
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -63,6 +64,15 @@ pub struct Config {
     pub history_limit: usize,
     #[serde(default)]
     pub user: Vec<User>,
+    #[serde(default = "default_allowed_networks")]
+    pub allowed_networks: Vec<IpNet>,
+}
+
+fn default_allowed_networks() -> Vec<IpNet> {
+    ["127.0.0.1/32", "::1/128"]
+        .iter()
+        .map(|net| net.parse().expect("сеть по умолчанию"))
+        .collect()
 }
 
 fn default_stats_dir() -> PathBuf {
@@ -134,6 +144,9 @@ impl Config {
         if self.history_limit == 0 {
             bail!("history_limit должен быть положительным");
         }
+        if self.allowed_networks.is_empty() {
+            bail!("allowed_networks пуст: панель будет недоступна");
+        }
         Ok(())
     }
 
@@ -159,6 +172,7 @@ mod tests {
             helper_socket: "/run/socat-helper/control.sock".into(),
             history_file: "/var/lib/web-socat/history.jsonl".into(),
             history_limit: 200,
+            allowed_networks: default_allowed_networks(),
             user: vec![User {
                 name: "adm".into(),
                 role: Role::Admin,
@@ -170,6 +184,23 @@ mod tests {
     #[test]
     fn accepts_valid_config() {
         assert!(base().validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_allowed_networks() {
+        let mut config = base();
+        config.allowed_networks.clear();
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn defaults_to_loopback_only() {
+        let nets = default_allowed_networks();
+        assert_eq!(nets.len(), 2);
+        assert!(
+            nets.iter()
+                .all(|net| net.prefix_len() == 32 || net.prefix_len() == 128)
+        );
     }
 
     #[test]

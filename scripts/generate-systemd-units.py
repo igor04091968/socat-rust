@@ -35,7 +35,7 @@ RestrictAddressFamilies=AF_INET AF_INET6
 LogsDirectory=socat-rust
 LogsDirectoryMode=0750
 ReadWritePaths=/var/log/socat-rust
-ReadWritePaths=/run/socat-rust
+ReadWritePaths=/run/socat-rust{extra_paths}
 LimitNOFILE=4096
 
 [Install]
@@ -88,8 +88,15 @@ def main() -> None:
         if not isinstance(uid, int) or uid < 1:
             raise SystemExit(f"{name}: uid must be a positive integer")
         problems.extend(require_account(name, uid))
+        extra_paths = ""
+        log_file = relay.get("log_file")
+        if log_file:
+            parent = pathlib.PurePath(log_file).parent
+            extra_paths = f"\nReadWritePaths={parent}"
         path = args.output_dir / f"socat-rust-{name}.service"
-        path.write_text(UNIT.format(name=name, uid=uid), encoding="utf-8")
+        path.write_text(
+            UNIT.format(name=name, uid=uid, extra_paths=extra_paths), encoding="utf-8"
+        )
         os.chmod(path, 0o644)
         print(path)
     if problems:

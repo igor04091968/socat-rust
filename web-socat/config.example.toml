@@ -17,6 +17,10 @@ helper_socket = "/run/socat-helper/control.sock"
 history_file = "/var/lib/web-socat/history.jsonl"
 history_limit = 200
 
+# Сети, которым разрешён доступ к панели (CIDR). Пустой список запрещает всё.
+# По умолчанию только петля; добавьте рабочие подсети и адрес администратора.
+allowed_networks = ["127.0.0.1/32", "::1/128"]
+
 # Пароль задаётся хешем: web-socat hash-password
 [[user]]
 name = "observer"

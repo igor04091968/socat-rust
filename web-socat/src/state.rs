@@ -146,6 +146,45 @@ pub struct RelayView {
     pub inbound_tls: Option<String>,
     pub outbound_tls: Option<String>,
     pub max_connections: Option<usize>,
+    pub cert_note: Option<CertNote>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CertNote {
+    pub bad: bool,
+    pub text: String,
+}
+
+pub fn cert_note(path: &str) -> Option<CertNote> {
+    if path.trim().is_empty() {
+        return None;
+    }
+    let check = |seconds: &str| {
+        std::process::Command::new("openssl")
+            .args(["x509", "-noout", "-checkend", seconds, "-in", path])
+            .output()
+            .map(|output| output.status.success())
+            .ok()
+    };
+    let date = std::process::Command::new("openssl")
+        .args(["x509", "-noout", "-enddate", "-in", path])
+        .output()
+        .ok()
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+    match check("0")? {
+        false => Some(CertNote {
+            bad: true,
+            text: format!("сертификат истёк: {date}"),
+        }),
+        true => match check("2592000")? {
+            false => Some(CertNote {
+                bad: false,
+                text: format!("сертификат истекает: {date}"),
+            }),
+            true => None,
+        },
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,8 +404,80 @@ pub async fn collect(
             inbound_tls: tls_mode(&relay.inbound_tls.as_ref().and_then(|tls| tls.mode.clone())),
             outbound_tls: tls_mode(&relay.outbound_tls.as_ref().and_then(|tls| tls.mode.clone())),
             max_connections: relay.max_connections,
+            cert_note: relay
+                .inbound_tls
+                .as_ref()
+                .and_then(|tls| cert_note(&tls.certificate))
+                .or_else(|| {
+                    relay
+                        .outbound_tls
+                        .as_ref()
+                        .and_then(|tls| cert_note(&tls.ca_file))
+                }),
         });
     }
     views.sort_by(|left, right| left.name.cmp(&right.name));
     views
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cert_note_reports_expiry() {
+        let dir = std::env::temp_dir().join(format!("ws-cert-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let key = dir.join("k.pem");
+        let cert = dir.join("c.pem");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(
+                status.status.success(),
+                "{}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        };
+        run(&[
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=t", "-keyout", "k.pem",
+            "-out", "c.pem", "-days", "365",
+        ]);
+        assert!(cert_note(&cert.display().to_string()).is_none());
+        run(&[
+            "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=old", "-keyout", "old.key",
+            "-out", "old.csr",
+        ]);
+        std::fs::write(
+            dir.join("ca.cnf"),
+            "[ca]\ndefault_ca=CA\n[CA]\ndir=.\ndatabase=index.txt\nnew_certs_dir=.\n\
+certificate=c.pem\nprivate_key=k.pem\nserial=serial\ndefault_md=sha256\npolicy=pol\n\
+[pol]\ncommonName=supplied\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.txt"), "").unwrap();
+        std::fs::write(dir.join("serial"), "01\n").unwrap();
+        run(&[
+            "ca",
+            "-batch",
+            "-config",
+            "ca.cnf",
+            "-in",
+            "old.csr",
+            "-out",
+            "old.pem",
+            "-startdate",
+            "20190101000000Z",
+            "-enddate",
+            "20200101000000Z",
+        ]);
+        let note = cert_note(&dir.join("old.pem").display().to_string()).unwrap();
+        assert!(note.bad);
+        assert!(note.text.contains("истёк"));
+        assert!(cert_note("").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

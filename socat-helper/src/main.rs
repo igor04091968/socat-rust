@@ -46,6 +46,8 @@ struct Request {
     revision: String,
     #[serde(default)]
     settings: Option<Settings>,
+    #[serde(default)]
+    port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -232,7 +234,7 @@ impl Helper {
 
     async fn handle(&self, request: Request) -> Response {
         let action = request.action.as_str();
-        if !matches!(action, "start" | "stop" | "restart" | "save") {
+        if !matches!(action, "start" | "stop" | "restart" | "save" | "port") {
             return Response {
                 ok: false,
                 message: format!("неизвестное действие: {action}"),
@@ -268,6 +270,9 @@ impl Helper {
 
         if action == "save" {
             return self.save(&request).await;
+        }
+        if action == "port" {
+            return self.port(&request).await;
         }
 
         let unit = format!("{}{}.service", self.args.unit_prefix, request.relay);
@@ -332,6 +337,65 @@ impl Helper {
                 };
             }
         };
+        self.commit(request, backup, edited).await
+    }
+
+    async fn port(&self, request: &Request) -> Response {
+        let Some(port) = request.port else {
+            return Response {
+                ok: false,
+                message: "нет порта".into(),
+                state: String::new(),
+            };
+        };
+        if port == 0 {
+            return Response {
+                ok: false,
+                message: "порт должен быть 1..65535".into(),
+                state: String::new(),
+            };
+        }
+        let text = match tokio::fs::read_to_string(&self.args.config).await {
+            Ok(text) => text,
+            Err(error) => {
+                return Response {
+                    ok: false,
+                    message: format!("прочитать конфигурацию: {error}"),
+                    state: String::new(),
+                };
+            }
+        };
+        if request.revision != sha256_hex(text.as_bytes()) {
+            return Response {
+                ok: false,
+                message: "конфигурация изменилась, обновите страницу".into(),
+                state: self.state(&request.relay).await,
+            };
+        }
+        let edited = match set_port(&text, &request.relay, port) {
+            Ok(edited) => edited,
+            Err(error) => {
+                return Response {
+                    ok: false,
+                    message: format!("{error:#}"),
+                    state: self.state(&request.relay).await,
+                };
+            }
+        };
+        let backup = match self.backup(&request.relay).await {
+            Ok(path) => path,
+            Err(error) => {
+                return Response {
+                    ok: false,
+                    message: format!("резервная копия: {error:#}"),
+                    state: String::new(),
+                };
+            }
+        };
+        self.commit(request, backup, edited).await
+    }
+
+    async fn commit(&self, request: &Request, backup: PathBuf, edited: String) -> Response {
         if let Err(error) = self.write_config(&edited).await {
             return Response {
                 ok: false,
@@ -651,6 +715,40 @@ fn sha256_hex(bytes: &[u8]) -> String {
     out
 }
 
+fn set_port(text: &str, relay: &str, port: u16) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = text.parse().context("разобрать конфигурацию")?;
+    let relays = doc["relay"]
+        .as_array_of_tables_mut()
+        .context("в конфигурации нет массива relay")?;
+    let mut listen = None;
+    for table in relays.iter() {
+        let name = table.get("name").and_then(|name| name.as_str());
+        let current = table.get("listen").and_then(|listen| listen.as_str());
+        if name != Some(relay) {
+            if let Some(current) = current {
+                if current.rsplit(':').next() == Some(port.to_string().as_str()) {
+                    bail!("порт {port} уже занят профилем {}", name.unwrap_or("?"));
+                }
+            }
+        } else {
+            listen = current.map(str::to_owned);
+        }
+    }
+    let listen = listen.with_context(|| format!("у профиля {relay} нет адреса прослушивания"))?;
+    let (host, _) = listen
+        .rsplit_once(':')
+        .with_context(|| format!("не разобрать адрес {listen}"))?;
+    if host.trim().is_empty() {
+        bail!("пустой адрес прослушивания");
+    }
+    let table = relays
+        .iter_mut()
+        .find(|table| table.get("name").and_then(|name| name.as_str()) == Some(relay))
+        .with_context(|| format!("профиль не найден: {relay}"))?;
+    table["listen"] = toml_edit::value(format!("{host}:{port}"));
+    Ok(doc.to_string())
+}
+
 fn apply_settings(text: &str, relay: &str, settings: &Settings) -> Result<String> {
     let mut doc: toml_edit::DocumentMut = text.parse().context("разобрать конфигурацию")?;
     let relays = doc["relay"]
@@ -782,6 +880,7 @@ mod tests {
                 user: "u".into(),
                 revision: String::new(),
                 settings: None,
+                port: None,
             })
             .await;
         assert!(!response.ok);
@@ -799,6 +898,7 @@ mod tests {
                 user: "u".into(),
                 revision: String::new(),
                 settings: None,
+                port: None,
             })
             .await;
         assert!(!response.ok);
@@ -819,6 +919,35 @@ mod tests {
             inbound_tls: None,
             outbound_tls: None,
         }
+    }
+
+    #[test]
+    fn set_port_keeps_host() {
+        let text =
+            "[[relay]]\nname = \"alpha\"\nlisten = \"0.0.0.0:8001\"\nupstream = \"127.0.0.1:2\"\n";
+        let edited = set_port(text, "alpha", 9001).unwrap();
+        assert!(edited.contains("listen = \"0.0.0.0:9001\""));
+    }
+
+    #[test]
+    fn set_port_keeps_ipv6_brackets() {
+        let text =
+            "[[relay]]\nname = \"alpha\"\nlisten = \"[::1]:8001\"\nupstream = \"127.0.0.1:2\"\n";
+        let edited = set_port(text, "alpha", 9001).unwrap();
+        assert!(edited.contains("listen = \"[::1]:9001\""));
+    }
+
+    #[test]
+    fn set_port_rejects_busy_port() {
+        let text = "[[relay]]\nname = \"alpha\"\nlisten = \"127.0.0.1:8001\"\nupstream = \"127.0.0.1:2\"\n\n[[relay]]\nname = \"beta\"\nlisten = \"127.0.0.1:8002\"\nupstream = \"127.0.0.1:3\"\n";
+        assert!(set_port(text, "alpha", 8002).is_err());
+        assert!(set_port(text, "alpha", 8001).is_ok());
+    }
+
+    #[test]
+    fn set_port_rejects_unknown_relay() {
+        let text = "[[relay]]\nname = \"alpha\"\nlisten = \"127.0.0.1:8001\"\nupstream = \"127.0.0.1:2\"\n";
+        assert!(set_port(text, "beta", 9001).is_err());
     }
 
     #[test]
@@ -945,6 +1074,7 @@ mod tests {
                 user: "u".into(),
                 revision: "deadbeef".into(),
                 settings: Some(settings()),
+                port: None,
             })
             .await;
         assert!(!response.ok);
@@ -962,6 +1092,7 @@ mod tests {
                 user: "u".into(),
                 revision: String::new(),
                 settings: None,
+                port: None,
             })
             .await;
         assert!(!response.ok);
@@ -980,6 +1111,7 @@ mod tests {
                 user: "u".into(),
                 revision: String::new(),
                 settings: None,
+                port: None,
             })
             .await;
         assert!(!response.ok);

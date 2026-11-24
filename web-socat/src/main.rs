@@ -133,7 +133,7 @@ async fn serve(config_path: &Path) -> Result<()> {
     println!("web-socat слушает https://{listen}");
     axum_server::bind_rustls(listen, tls)
         .handle(handle)
-        .serve(router.into_make_service())
+        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("работа HTTPS-сервера")
 }

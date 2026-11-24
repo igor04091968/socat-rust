@@ -3,11 +3,13 @@ use crate::config::{Config, Role};
 use crate::helper;
 use crate::state::{self, RelayView, Service};
 use axum::Router;
-use axum::extract::{Form, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::extract::{ConnectInfo, Form, Query, State};
+use axum::http::{HeaderMap, Request, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use serde::Deserialize;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,11 +26,39 @@ pub fn router(app: Shared) -> Router {
         .route("/login", get(login_form).post(login))
         .route("/logout", post(logout))
         .route("/action", post(action))
+        .route("/port", post(port))
         .route("/edit/{name}", get(edit_form))
         .route("/save", post(save))
         .route("/history", get(history))
         .route("/healthz", get(healthz))
+        .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
+}
+
+async fn guard(
+    State(app): State<Shared>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    request: Request<axum::body::Body>,
+    next: Next,
+) -> Response {
+    let ip = normalize(addr.ip());
+    if !address_allowed(&app.config.allowed_networks, ip) {
+        return (StatusCode::FORBIDDEN, format!("адрес {ip} не разрешён\n")).into_response();
+    }
+    next.run(request).await
+}
+
+fn normalize(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+        v4 => v4,
+    }
+}
+
+fn address_allowed(nets: &[ipnet::IpNet], ip: std::net::IpAddr) -> bool {
+    nets.iter().any(|net| net.contains(&ip))
 }
 
 pub fn redirect(location: &str) -> Response {
@@ -85,6 +115,10 @@ tr:last-child td { border-bottom:none; }
 .mono { font-family:ui-monospace, monospace; font-size:13px; }
 .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); } .idle, .muted { color:var(--idle); }
 .badge { display:inline-block; padding:1px 8px; border-radius:999px; border:1px solid currentColor; font-size:12px; }
+.cert { font-size:11px; margin-top:3px; }
+.cert.bad { color:var(--bad); }
+.cert.warn { color:#9a6700; }
+.flash.warn { border-color:#9a6700; color:#9a6700; }
 .stale { font-size:12px; color:var(--warn); }
 .empty { padding:24px; text-align:center; color:#57606a; }
 form.login { max-width:340px; margin:60px auto; background:#fff; padding:24px; border:1px solid #d0d7de; border-radius:10px; }
@@ -101,6 +135,7 @@ td.actions form { display:inline; }
 td.actions button { padding:3px 9px; margin:0 4px 0 0; border:1px solid #d0d7de; border-radius:6px; background:#f6f8fa; font:inherit; font-size:13px; cursor:pointer; }
 td.actions button.stop { color:var(--bad); }
 td.actions a.edit { margin-right:8px; }
+td.actions form.port input { width:64px; padding:3px 5px; border:1px solid #d0d7de; border-radius:6px; font:inherit; font-size:13px; }
 form.edit { max-width:620px; background:#fff; padding:20px; border:1px solid #d0d7de; border-radius:10px; }
 form.edit label { display:block; margin:12px 0 4px; font-size:13px; font-weight:600; }
 form.edit input[type=text], form.edit input[type=number], form.edit textarea { width:100%; padding:7px; border:1px solid #d0d7de; border-radius:6px; font:inherit; }
@@ -185,6 +220,28 @@ async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
     response
 }
 
+fn panel_cert_banner(path: &std::path::Path) -> String {
+    match state::cert_note(&path.display().to_string()) {
+        Some(note) => format!(
+            "<p class=\"flash {}\">Сертификат панели: {}</p>",
+            if note.bad { "err" } else { "warn" },
+            escape(&note.text)
+        ),
+        None => String::new(),
+    }
+}
+
+fn cert_hint(note: Option<&state::CertNote>) -> String {
+    match note {
+        Some(note) => format!(
+            "<div class=\"cert {}\">{}</div>",
+            if note.bad { "bad" } else { "warn" },
+            escape(&note.text)
+        ),
+        None => String::new(),
+    }
+}
+
 fn tls_badge(mode: &Option<String>) -> String {
     match mode.as_deref() {
         Some(mode) => format!("<span class=\"badge\">{}</span>", escape(mode)),
@@ -192,7 +249,7 @@ fn tls_badge(mode: &Option<String>) -> String {
     }
 }
 
-fn row(view: &RelayView, role: Role) -> String {
+fn row(view: &RelayView, role: Role, revision: Option<&str>) -> String {
     let port = match view.port_open {
         Some(true) => "<span class=\"ok\">открыт</span>",
         Some(false) => "<span class=\"bad\">закрыт</span>",
@@ -227,6 +284,19 @@ fn row(view: &RelayView, role: Role) -> String {
             )
         };
         let mut cell = String::new();
+        if let Some(revision) = revision {
+            let port = view.listen.rsplit(':').next().unwrap_or_default();
+            cell.push_str(&format!(
+                "<form method=\"post\" action=\"/port\" class=\"port\">\
+<input type=\"hidden\" name=\"relay\" value=\"{name}\">\
+<input type=\"hidden\" name=\"revision\" value=\"{revision}\">\
+<input type=\"number\" name=\"port\" min=\"1\" max=\"65535\" value=\"{port}\" title=\"Новый порт\" required>\
+<button type=\"submit\">Порт</button></form>",
+                name = escape(&view.name),
+                revision = escape(revision),
+                port = escape(port),
+            ));
+        }
         if role.at_least(Role::Admin) {
             cell.push_str(&format!(
                 "<a class=\"edit\" href=\"/edit/{}\">Изменить</a>",
@@ -259,7 +329,11 @@ fn row(view: &RelayView, role: Role) -> String {
         label = view.service.label(),
         dest_class = view.destination.class(),
         dest = escape(&view.destination.label()),
-        inbound = tls_badge(&view.inbound_tls),
+        inbound = format!(
+            "{}{}",
+            tls_badge(&view.inbound_tls),
+            cert_hint(view.cert_note.as_ref())
+        ),
         outbound = tls_badge(&view.outbound_tls),
     )
 }
@@ -324,7 +398,15 @@ async fn index(
     let body = if views.is_empty() {
         "<p class=\"empty\">В конфигурации нет ретрансляторов.</p>".to_owned()
     } else {
-        let rows: String = views.iter().map(|view| row(view, session.role)).collect();
+        let revision = if session.role.at_least(Role::Operator) {
+            helper::revision(&app.config.relays_config).ok()
+        } else {
+            None
+        };
+        let rows: String = views
+            .iter()
+            .map(|view| row(view, session.role, revision.as_deref()))
+            .collect();
         let actions_header = if session.role.at_least(Role::Operator) {
             "<th>Действия</th>"
         } else {
@@ -346,10 +428,11 @@ async fn index(
 <span class=\"spacer\"></span>\
 <span class=\"who\">{user} · {role}</span>\
 <form method=\"post\" action=\"/logout\"><button class=\"link\" type=\"submit\">Выйти</button></form>\
-</header><main>{flash}{body}</main>",
+</header><main>{flash}{panel_cert}{body}</main>",
             total = views.len(),
             user = escape(&session.user),
             flash = flash_banner(&flash),
+            panel_cert = panel_cert_banner(&app.config.tls_certificate),
         ),
     )
     .into_response()
@@ -361,17 +444,25 @@ struct ActionForm {
     action: String,
 }
 
-fn same_origin(headers: &HeaderMap) -> bool {
+#[derive(Deserialize)]
+struct PortForm {
+    relay: String,
+    revision: String,
+    port: u16,
+}
+
+fn same_origin(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
     let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
     else {
         return true;
     };
-    let Some(host) = headers
+    let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
-    else {
+        .or_else(|| uri.authority().map(|authority| authority.as_str()));
+    let Some(host) = host else {
         return false;
     };
     origin == format!("https://{host}")
@@ -380,6 +471,7 @@ fn same_origin(headers: &HeaderMap) -> bool {
 async fn action(
     State(app): State<Shared>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Form(form): Form<ActionForm>,
 ) -> Response {
     let session = match auth::require(&app.sessions, &headers) {
@@ -397,7 +489,7 @@ async fn action(
         )
             .into_response();
     }
-    if !same_origin(&headers) {
+    if !same_origin(&headers, &uri) {
         return redirect(&flash_location("Запрос с чужого источника", true));
     }
     if !matches!(form.action.as_str(), "start" | "stop" | "restart") {
@@ -427,6 +519,63 @@ async fn action(
         &form.action,
         &form.relay,
         &session.user,
+        timeout,
+    )
+    .await;
+    let (message, error) = match result {
+        Ok(answer) => (
+            format!(
+                "{}: {} (состояние: {})",
+                form.relay, answer.message, answer.state
+            ),
+            !answer.ok,
+        ),
+        Err(error) => (format!("{}: {error:#}", form.relay), true),
+    };
+    redirect(&flash_location(&message, error))
+}
+
+async fn port(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+    Form(form): Form<PortForm>,
+) -> Response {
+    let session = match auth::require(&app.sessions, &headers) {
+        Ok(session) => session,
+        Err(response) => return response,
+    };
+    if !session.role.at_least(Role::Operator) {
+        return forbidden();
+    }
+    if !same_origin(&headers, &uri) {
+        return redirect(&flash_location("Запрос с чужого источника", true));
+    }
+    if form.port == 0 {
+        return redirect(&flash_location("Порт должен быть 1..65535", true));
+    }
+    let relays = match state::load_relays(&app.config.relays_config) {
+        Ok(relays) => relays,
+        Err(error) => {
+            return redirect(&flash_location(
+                &format!("Конфигурация не прочитана: {error:#}"),
+                true,
+            ));
+        }
+    };
+    if !relays.iter().any(|relay| relay.name == form.relay) {
+        return redirect(&flash_location(
+            &format!("Неизвестный профиль: {}", form.relay),
+            true,
+        ));
+    }
+    let timeout = Duration::from_millis(app.config.command_timeout_ms.max(35_000));
+    let result = helper::set_port(
+        &app.config.helper_socket,
+        &form.relay,
+        &session.user,
+        &form.revision,
+        form.port,
         timeout,
     )
     .await;
@@ -519,29 +668,61 @@ mod tests {
     }
 
     #[test]
+    fn address_allowed_matches_networks() {
+        let nets: Vec<ipnet::IpNet> = ["10.19.2.0/24", "127.0.0.1/32"]
+            .iter()
+            .map(|net| net.parse().unwrap())
+            .collect();
+        assert!(address_allowed(&nets, "10.19.2.83".parse().unwrap()));
+        assert!(address_allowed(&nets, "127.0.0.1".parse().unwrap()));
+        assert!(!address_allowed(&nets, "10.19.3.1".parse().unwrap()));
+    }
+
+    #[test]
+    fn normalize_unwraps_v4_mapped() {
+        let mapped: std::net::IpAddr = "::ffff:10.19.2.83".parse().unwrap();
+        assert_eq!(normalize(mapped).to_string(), "10.19.2.83");
+    }
+
+    #[test]
     fn same_origin_accepts_matching() {
-        assert!(same_origin(&headers(
-            Some("https://panel:8443"),
-            Some("panel:8443")
-        )));
+        assert!(same_origin(
+            &headers(Some("https://panel:8443"), Some("panel:8443")),
+            &"/".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn same_origin_uses_authority_without_host() {
+        let uri: axum::http::Uri = "https://panel:8443/save".parse().unwrap();
+        assert!(same_origin(
+            &headers(Some("https://panel:8443"), None),
+            &uri
+        ));
     }
 
     #[test]
     fn same_origin_rejects_foreign() {
-        assert!(!same_origin(&headers(
-            Some("https://evil"),
-            Some("panel:8443")
-        )));
+        assert!(!same_origin(
+            &headers(Some("https://evil"), Some("panel:8443")),
+            &"/".parse().unwrap()
+        ));
     }
 
     #[test]
     fn same_origin_allows_missing_origin() {
-        assert!(same_origin(&headers(None, Some("panel:8443"))));
+        assert!(same_origin(
+            &headers(None, Some("panel:8443")),
+            &"/".parse().unwrap()
+        ));
     }
 
     #[test]
     fn same_origin_requires_host() {
-        assert!(!same_origin(&headers(Some("https://panel"), None)));
+        assert!(!same_origin(
+            &headers(Some("https://panel"), None),
+            &"/".parse().unwrap()
+        ));
     }
 
     #[test]
@@ -761,7 +942,7 @@ async fn edit_form(
         &format!(
             "<header><h1>Настройка {name}</h1><a class=\"who\" href=\"/\">Состояние</a>\
 <span class=\"spacer\"></span><span class=\"who\">{user} · {role}</span></header>\
-<main>{flash}<form class=\"edit\" method=\"post\" action=\"/save\">\
+<main>{flash}{panel_cert}<form class=\"edit\" method=\"post\" action=\"/save\">\
 <input type=\"hidden\" name=\"revision\" value=\"{revision}\">\
 <input type=\"hidden\" name=\"relay\" value=\"{name}\">\
 <label for=\"listen\">Адрес прослушивания</label>\
@@ -808,6 +989,7 @@ async fn edit_form(
             user = escape(&session.user),
             role = session.role.as_str(),
             flash = flash_banner(&flash),
+            panel_cert = panel_cert_banner(&app.config.tls_certificate),
             revision = escape(&revision),
             listen = escape(&relay.listen),
             upstream = escape(relay.upstream.as_deref().unwrap_or("")),
@@ -996,6 +1178,7 @@ fn build_settings(form: &SaveForm) -> Result<helper::Settings, String> {
 async fn save(
     State(app): State<Shared>,
     headers: HeaderMap,
+    uri: axum::http::Uri,
     Form(form): Form<SaveForm>,
 ) -> Response {
     let session = match auth::require(&app.sessions, &headers) {
@@ -1006,7 +1189,7 @@ async fn save(
         return forbidden();
     }
     let edit = format!("/edit/{}", encode(&form.relay));
-    if !same_origin(&headers) {
+    if !same_origin(&headers, &uri) {
         return redirect(&format!(
             "{edit}?err={}",
             encode("Запрос с чужого источника")
