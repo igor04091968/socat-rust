@@ -290,24 +290,36 @@ async fn systemd_states(names: &[String], timeout: Duration) -> Option<HashMap<S
         } else {
             Service::Unknown
         };
-        // Шаблонный юнит приоритетнее сгенерированного.
+        let template = id.starts_with("socat-rust@");
         let name = id
             .strip_prefix("socat-rust@")
             .or_else(|| id.strip_prefix("socat-rust-"))
             .and_then(|rest| rest.strip_suffix(".service"))
             .map(str::to_owned);
         if let Some(name) = name {
-            states
-                .entry(name)
-                .and_modify(|existing| {
-                    if *existing == Service::NoUnit {
-                        *existing = state;
-                    }
-                })
-                .or_insert(state);
+            merge_state(&mut states, name, state, template);
         }
     }
     Some(states)
+}
+
+fn merge_state(
+    states: &mut HashMap<String, Service>,
+    name: String,
+    state: Service,
+    template: bool,
+) {
+    match states.entry(name) {
+        std::collections::hash_map::Entry::Vacant(entry) => {
+            entry.insert(state);
+        }
+        std::collections::hash_map::Entry::Occupied(mut entry) => {
+            // Конкретный юнит важнее шаблонного, шаблон заполняет только пропуск.
+            if !template || *entry.get() == Service::NoUnit {
+                entry.insert(state);
+            }
+        }
+    }
 }
 
 async fn port_open(listen: &str, timeout: Duration) -> Option<bool> {
@@ -423,6 +435,24 @@ pub async fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concrete_unit_wins_over_template() {
+        let mut states = HashMap::new();
+        merge_state(&mut states, "t0".into(), Service::Stopped, true);
+        merge_state(&mut states, "t0".into(), Service::Running, false);
+        assert_eq!(states["t0"], Service::Running);
+        merge_state(&mut states, "t0".into(), Service::Stopped, true);
+        assert_eq!(states["t0"], Service::Running);
+    }
+
+    #[test]
+    fn template_fills_missing_unit() {
+        let mut states = HashMap::new();
+        merge_state(&mut states, "t0".into(), Service::NoUnit, false);
+        merge_state(&mut states, "t0".into(), Service::Stopped, true);
+        assert_eq!(states["t0"], Service::Stopped);
+    }
 
     #[test]
     fn cert_note_reports_expiry() {
