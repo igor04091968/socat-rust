@@ -1377,7 +1377,7 @@ fn source_review_page(
 <input type=\"hidden\" name=\"preview_revision\" value=\"{}\">\
 <input type=\"hidden\" name=\"rollback_option_present\" value=\"true\">\
 <textarea name=\"contents\" hidden>{}</textarea>\
-<label class=\"nft-auto-rollback\"><input type=\"checkbox\" name=\"auto_rollback\" value=\"true\" checked>Автооткат через 5 минут</label>\
+<label class=\"nft-auto-rollback\"><input type=\"checkbox\" name=\"auto_rollback\" value=\"true\">Автооткат через 5 минут</label>\
 <button type=\"submit\" onclick=\"return confirm(this.form.elements.auto_rollback.checked ? 'Применить проверенную таблицу ip snb? Без подтверждения она откатится через 5 минут.' : 'Применить таблицу ip snb без автоматического отката?')\">Применить</button></form>\
 <p><a href=\"/firewall\">Отменить</a></p></section></main>",
             nav(user, role),
