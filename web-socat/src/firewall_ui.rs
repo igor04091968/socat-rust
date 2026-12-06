@@ -120,6 +120,10 @@ struct SourceRuleAddForm {
     #[serde(default)]
     destination_port: String,
     #[serde(default)]
+    input_interface: String,
+    #[serde(default)]
+    output_interface: String,
+    #[serde(default)]
     dnat: bool,
     #[serde(default)]
     dnat_address: String,
@@ -614,6 +618,16 @@ fn nft_source_page_body(
         } else {
             ""
         };
+        let interface_options = system_interface_names()
+            .iter()
+            .map(|name| {
+                format!(
+                    "<option value=\"{}\">{}</option>",
+                    escape(name),
+                    escape(name)
+                )
+            })
+            .collect::<String>();
         format!(
             "<details{open}><summary>Редактировать /etc/nftables/snb.nft</summary>\
 <form class=\"edit nft-source-editor\" method=\"post\" action=\"/firewall/source/preview\">{csrf}\
@@ -622,6 +636,10 @@ fn nft_source_page_body(
 <label for=\"nft-rule-direction\">Направление</label><select id=\"nft-rule-direction\" name=\"direction\">\
 <option value=\"input\">input — входящий трафик</option><option value=\"output\">output — исходящий трафик</option>\
 <option value=\"forward\">forward — транзитный трафик</option></select>\
+<fieldset class=\"nft-interface-fields\"><legend>Интерфейсы (необязательно)</legend>\
+<div id=\"nft-rule-iif-fields\"><label for=\"nft-rule-iif\">Входящий интерфейс</label><select id=\"nft-rule-iif\" name=\"input_interface\"><option value=\"\">Любой интерфейс</option>{interfaces}</select></div>\
+<div id=\"nft-rule-oif-fields\"><label for=\"nft-rule-oif\">Исходящий интерфейс</label><select id=\"nft-rule-oif\" name=\"output_interface\"><option value=\"\">Любой интерфейс</option>{interfaces}</select></div>\
+<p id=\"nft-rule-interface-hint\" class=\"hint\">Список интерфейсов прочитан из системы при открытии страницы. Обновите страницу после изменения сетевых интерфейсов. Для DNAT в направлении forward ограничение по исходящему интерфейсу недоступно до маршрутизации.</p></fieldset>\
 <label for=\"nft-rule-protocol\">Протокол</label>\
 <input id=\"nft-rule-protocol\" name=\"protocol\" type=\"text\" list=\"nft-rule-protocols\" maxlength=\"32\" value=\"tcp\" placeholder=\"пусто — все протоколы\">\
 <datalist id=\"nft-rule-protocols\"><option value=\"tcp\"><option value=\"udp\"><option value=\"icmp\"><option value=\"gre\"></datalist>\
@@ -651,6 +669,7 @@ fn nft_source_page_body(
 <p class=\"hint\">Новое правило добавится первым в выбранную цепочку. Для «Логировать» обработка продолжается следующими правилами. После добавления запустите проверку синтаксиса.</p></fieldset>\
 <script>(function(){{const protocol=document.getElementById('nft-rule-protocol');const fields=document.getElementById('nft-tcp-udp-fields');if(protocol&&fields){{const toggle=()=>{{const enabled=['tcp','udp'].includes(protocol.value.trim().toLowerCase());fields.hidden=!enabled;fields.querySelectorAll('input').forEach(input=>input.disabled=!enabled)}};protocol.addEventListener('input',toggle);toggle()}}const ipv4Valid=value=>{{const octets=value.trim().split('.');return octets.length===4&&octets.every(part=>part.length>0&&part.length<=3&&[...part].every(char=>char>='0'&&char<='9')&&Number(part)<=255)}};['dnat','snat'].forEach(kind=>{{const check=document.getElementById('nft-rule-'+kind+'-enabled');const group=document.getElementById('nft-rule-'+kind+'-fields');const address=document.getElementById('nft-rule-'+kind+'-address');const feedback=document.getElementById('nft-rule-'+kind+'-feedback');if(!check||!group||!address)return;const validate=()=>{{const enabled=check.checked;const value=address.value.trim();const valid=ipv4Valid(value);group.hidden=!enabled;address.disabled=!enabled;address.required=enabled;address.setCustomValidity(enabled&&!valid?'Укажите корректный IPv4-адрес':'');if(feedback)feedback.textContent=!enabled?'':!value?'Введите IPv4-адрес':valid?'IPv4-адрес корректен':'Неверный IPv4-адрес'}};check.addEventListener('change',validate);address.addEventListener('input',validate);validate()}})}})();</script>\
 <script>(function(){{const protocol=document.getElementById('nft-rule-protocol');const isTcpUdp=()=>protocol&&['tcp','udp'].includes(protocol.value.trim().toLowerCase());const validPort=value=>{{const parts=value.trim().split('-');if(parts.length>2)return false;const ports=parts.map(part=>/^[0-9]+$/.test(part)?Number(part):NaN);return ports.every(port=>Number.isInteger(port)&&port>=1&&port<=65535)&&(ports.length===1||ports[0]<=ports[1])}};['dnat','snat'].forEach(kind=>{{const check=document.getElementById('nft-rule-'+kind+'-enabled');const fields=document.getElementById('nft-rule-'+kind+'-port-fields');const port=document.getElementById('nft-rule-'+kind+'-port');const feedback=document.getElementById('nft-rule-'+kind+'-port-feedback');if(!check||!fields||!port)return;const validate=()=>{{const active=check.checked;const value=port.value.trim();const valid=!value||validPort(value);const protocolValid=!value||isTcpUdp();fields.hidden=!active;port.disabled=!active;port.setCustomValidity(active&&!protocolValid?'Преобразование портов доступно только для TCP или UDP':active&&!valid?'Укажите порт 1..65535 или возрастающий диапазон':'');if(feedback)feedback.textContent=!active||!value?'':!protocolValid?'Преобразование портов доступно только для TCP или UDP':valid?'Порт или диапазон корректен':'Неверный порт или диапазон'}};check.addEventListener('change',validate);port.addEventListener('input',validate);if(protocol)protocol.addEventListener('input',validate);validate()}})}})();</script>\
+<script>(function(){{const direction=document.getElementById('nft-rule-direction');const dnat=document.getElementById('nft-rule-dnat-enabled');const iifGroup=document.getElementById('nft-rule-iif-fields');const oifGroup=document.getElementById('nft-rule-oif-fields');const iif=document.getElementById('nft-rule-iif');const oif=document.getElementById('nft-rule-oif');const hint=document.getElementById('nft-rule-interface-hint');if(!direction||!iifGroup||!oifGroup||!iif||!oif)return;const update=()=>{{const value=direction.value;const inputEnabled=value!=='output';const outputEnabled=value!=='input';iifGroup.hidden=!inputEnabled;iif.disabled=!inputEnabled;oifGroup.hidden=!outputEnabled;oif.disabled=!outputEnabled;const conflict=value==='forward'&&dnat&&dnat.checked&&oif.value!=='';oif.setCustomValidity(conflict?'DNAT в forward не может ограничиваться исходящим интерфейсом до маршрутизации':'');if(hint&&conflict)hint.textContent='Для DNAT в forward очистите исходящий интерфейс: перевод выполняется до маршрутизации.';else if(hint)hint.textContent='Список интерфейсов прочитан из системы при открытии страницы. Обновите страницу после изменения сетевых интерфейсов. Для DNAT в направлении forward ограничение по исходящему интерфейсу недоступно до маршрутизации.'}};direction.addEventListener('change',update);iif.addEventListener('change',update);oif.addEventListener('change',update);if(dnat)dnat.addEventListener('change',update);update()}})();</script>\
 <label for=\"nft-source\">Полный исходный файл; разрешена одна таблица <code>ip snb</code>.</label>\
 <textarea id=\"nft-source\" name=\"contents\" rows=\"48\" spellcheck=\"false\" wrap=\"off\">{contents}</textarea>\
 <button type=\"submit\">Проверить синтаксис</button></form></details>",
@@ -658,6 +677,7 @@ fn nft_source_page_body(
             csrf = hidden_csrf(csrf),
             revision = escape(source.revision.as_deref().unwrap_or_default()),
             contents = escape(contents),
+            interfaces = interface_options,
         )
     } else {
         "<p class=\"muted\">Редактирование доступно администраторам после чтения и файла, и активной таблицы.</p>".into()
@@ -777,6 +797,8 @@ async fn source_add_rule(
         &form.destination_address,
         &form.source_port,
         &form.destination_port,
+        &form.input_interface,
+        &form.output_interface,
         form.dnat,
         &form.dnat_address,
         &form.dnat_port,
@@ -821,6 +843,8 @@ fn add_simple_nft_rule(
     destination_address: &str,
     source_port: &str,
     destination_port: &str,
+    input_interface: &str,
+    output_interface: &str,
     dnat: bool,
     dnat_address: &str,
     dnat_port: &str,
@@ -908,6 +932,25 @@ fn add_simple_nft_rule(
             "в исходнике должна быть ровно одна цепочка ip snb {chain}"
         ));
     }
+    let interfaces = system_interface_names();
+    let input_interface =
+        normalize_system_interface(input_interface, "входящий интерфейс", &interfaces)?;
+    let output_interface =
+        normalize_system_interface(output_interface, "исходящий интерфейс", &interfaces)?;
+    match direction {
+        "input" if output_interface.is_some() => {
+            return Err("исходящий интерфейс нельзя задать для направления input".into());
+        }
+        "output" if input_interface.is_some() => {
+            return Err("входящий интерфейс нельзя задать для направления output".into());
+        }
+        _ => {}
+    }
+    if dnat && direction == "forward" && output_interface.is_some() {
+        return Err(
+            "DNAT в направлении forward выполняется до маршрутизации и не может быть ограничен исходящим интерфейсом".into(),
+        );
+    }
     let mut matches = String::new();
     if !protocol.is_empty() {
         matches.push_str(&format!(" ip protocol {protocol}"));
@@ -924,7 +967,14 @@ fn add_simple_nft_rule(
     if let Some(port) = destination_port.as_deref() {
         matches.push_str(&format!(" {protocol} dport {port}"));
     }
+    if direction == "output" {
+        append_interface_match(&mut matches, "oifname", output_interface.as_deref());
+    } else {
+        append_interface_match(&mut matches, "iifname", input_interface.as_deref());
+    }
     let mut filter_matches = String::new();
+    append_interface_match(&mut filter_matches, "iifname", input_interface.as_deref());
+    append_interface_match(&mut filter_matches, "oifname", output_interface.as_deref());
     if !protocol.is_empty() {
         filter_matches.push_str(&format!(" ip protocol {protocol}"));
     }
@@ -963,6 +1013,8 @@ fn add_simple_nft_rule(
     if let Some(port) = dnat_port.as_deref().or(destination_port.as_deref()) {
         snat_matches.push_str(&format!(" {protocol} dport {port}"));
     }
+    append_interface_match(&mut snat_matches, "iifname", input_interface.as_deref());
+    append_interface_match(&mut snat_matches, "oifname", output_interface.as_deref());
     let rule = format!(
         "add rule ip snb {chain}{filter_matches} {verdict} comment \"SNB web {label} {comment}\""
     );
@@ -1027,6 +1079,44 @@ fn normalize_nat_address(
         .parse::<std::net::Ipv4Addr>()
         .map(|address| Some(address.to_string()))
         .map_err(|_| format!("{field}: укажите корректный IPv4-адрес"))
+}
+
+fn system_interface_names() -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let mut names = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| !name.is_empty() && name.len() <= 15 && !name.chars().any(char::is_control))
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn normalize_system_interface(
+    value: &str,
+    field: &str,
+    available: &[String],
+) -> Result<Option<String>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if !available.iter().any(|name| name == value) {
+        return Err(format!(
+            "{field}: интерфейс отсутствует в системе; обновите страницу и выберите существующий"
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
+fn append_interface_match(expression: &mut String, key: &str, interface: Option<&str>) {
+    if let Some(interface) = interface {
+        let escaped = interface.replace('\\', "\\\\").replace('"', "\\\"");
+        expression.push_str(&format!(" {key} \"{escaped}\""));
+    }
 }
 
 fn normalize_nat_port(enabled: bool, value: &str, field: &str) -> Result<Option<String>, String> {

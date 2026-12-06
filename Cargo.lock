@@ -1480,7 +1480,7 @@ dependencies = [
 
 [[package]]
 name = "socat-rust"
-version = "0.1.26"
+version = "0.1.27"
 dependencies = [
  "anyhow",
  "clap",
@@ -1943,7 +1943,7 @@ dependencies = [
 
 [[package]]
 name = "web-socat"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "anyhow",
  "argon2",
