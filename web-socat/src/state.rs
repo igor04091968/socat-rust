@@ -31,6 +31,7 @@ pub struct RawRelay {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct RawInboundTls {
     #[serde(default)]
     pub mode: Option<String>,
@@ -43,6 +44,7 @@ pub struct RawInboundTls {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
 pub struct RawOutboundTls {
     #[serde(default)]
     pub mode: Option<String>,
@@ -458,7 +460,7 @@ mod tests {
     fn cert_note_reports_expiry() {
         let dir = std::env::temp_dir().join(format!("ws-cert-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let key = dir.join("k.pem");
+        let _key = dir.join("k.pem");
         let cert = dir.join("c.pem");
         let run = |args: &[&str]| {
             let status = std::process::Command::new("openssl")

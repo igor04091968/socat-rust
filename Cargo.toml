@@ -1,6 +1,6 @@
 [package]
 name = "socat-rust"
-version = "0.1.21"
+version = "0.1.25"
 edition = "2024"
 description = "Stable Linux TCP relay for Debian/systemd"
 license = "MIT"
@@ -34,5 +34,5 @@ lto = "thin"
 codegen-units = 1
 
 [workspace]
-members = [".", "web-socat", "socat-helper"]
+members = [".", "firewall-protocol", "web-socat", "socat-helper"]
 resolver = "3"

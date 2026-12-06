@@ -14,11 +14,18 @@ pub struct Session {
     pub user: String,
     pub role: Role,
     pub expires: Instant,
+    pub csrf: String,
 }
 
 #[derive(Default)]
 pub struct Sessions {
     inner: Mutex<HashMap<String, Session>>,
+}
+
+impl Session {
+    pub fn csrf(&self) -> &str {
+        &self.csrf
+    }
 }
 
 fn random_token() -> String {
@@ -58,6 +65,7 @@ impl Sessions {
             user: user.to_owned(),
             role,
             expires: Instant::now() + ttl,
+            csrf: random_token(),
         };
         let mut inner = self
             .inner

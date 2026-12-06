@@ -1,0 +1,24 @@
+[Unit]
+Description=Автооткат неподтверждённого файла /etc/nftables/snb.nft
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/socat-helper --firewall-cli nft-source-expire
+TimeoutStartSec=360
+User=root
+Group=web-socat
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/socat-helper /etc/nftables /var/backups/snb-nft-migration-20261205

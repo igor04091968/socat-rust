@@ -1,6 +1,6 @@
 [package]
 name = "web-socat"
-version = "0.1.0"
+version = "0.1.5"
 edition = "2024"
 description = "Web panel for socat-rust relays"
 license = "MIT"
@@ -8,9 +8,10 @@ license = "MIT"
 [dependencies]
 anyhow = "1.0"
 argon2 = "=0.6.0-rc.8"
-axum = "0.8"
+axum = { version = "0.8", features = ["multipart"] }
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 chrono = "0.4"
+firewall-protocol = { path = "../firewall-protocol" }
 hyper = "=1.6.0"
 hyper-util = "=0.1.11"
 clap = { version = "4.5", features = ["derive"] }

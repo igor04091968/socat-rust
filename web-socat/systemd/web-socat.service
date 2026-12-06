@@ -1,8 +1,8 @@
 [Unit]
 Description=web-socat — панель состояния ретрансляторов socat-rust
 Documentation=file:///usr/share/doc/web-socat/README_RU.md
-After=network-online.target socat-rust.slice
-Wants=network-online.target
+After=network-online.target socat-rust.slice socat-helper.service
+Wants=network-online.target socat-helper.service
 
 [Service]
 Type=simple

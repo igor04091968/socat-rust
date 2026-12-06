@@ -1,7 +1,11 @@
 use anyhow::{Context, Result, bail};
+use firewall_protocol::{
+    FirewallCommand, FirewallResult, MAX_WIRE_BYTES, PROTOCOL_VERSION, WireRequest, WireResponse,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
@@ -218,6 +222,60 @@ pub fn read_history(path: &Path, limit: usize) -> Result<Vec<HistoryEntry>> {
     entries.reverse();
     entries.truncate(limit);
     Ok(entries)
+}
+
+pub async fn firewall(
+    socket: &Path,
+    user: &str,
+    command: FirewallCommand,
+    timeout: Duration,
+) -> Result<FirewallResult> {
+    let request = WireRequest {
+        protocol: PROTOCOL_VERSION,
+        action: "firewall".into(),
+        relay: String::new(),
+        user: user.into(),
+        revision: String::new(),
+        firewall: Some(command),
+    };
+    let line = serde_json::to_string(&request)?;
+    if line.len() > MAX_WIRE_BYTES {
+        bail!("запрос firewall больше {} KiB", MAX_WIRE_BYTES / 1024);
+    }
+    let stream = tokio::time::timeout(timeout, UnixStream::connect(socket))
+        .await
+        .context("помощник не ответил вовремя")?
+        .with_context(|| format!("подключиться к {}", socket.display()))?;
+    let (read, mut write) = stream.into_split();
+    write
+        .write_all(format!("{line}\n").as_bytes())
+        .await
+        .context("отправить запрос помощнику")?;
+    write.flush().await.context("отправить запрос помощнику")?;
+    let mut reader = BufReader::new(read).take((MAX_WIRE_BYTES + 1) as u64);
+    let mut response = String::new();
+    tokio::time::timeout(timeout, reader.read_line(&mut response))
+        .await
+        .context("помощник не ответил вовремя")?
+        .context("прочитать ответ помощника")?;
+    if response.len() > MAX_WIRE_BYTES {
+        bail!("ответ помощника больше {} KiB", MAX_WIRE_BYTES / 1024);
+    }
+    let response: WireResponse =
+        serde_json::from_str(response.trim()).context("разобрать ответ помощника")?;
+    match response.firewall {
+        Some(result) => Ok(result),
+        None if response.message.contains("unknown field")
+            || response.message.contains("missing field `firewall`") =>
+        {
+            bail!("помощник устарел и не поддерживает firewall; обновите полный комплект")
+        }
+        None => bail!(if response.message.is_empty() {
+            "помощник не вернул состояние firewall".to_owned()
+        } else {
+            response.message
+        }),
+    }
 }
 
 #[cfg(test)]

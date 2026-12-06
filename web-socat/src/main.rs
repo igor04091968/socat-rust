@@ -1,5 +1,6 @@
 mod auth;
 mod config;
+mod firewall_ui;
 mod helper;
 mod state;
 mod web;

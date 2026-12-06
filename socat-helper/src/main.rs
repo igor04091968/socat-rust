@@ -1,11 +1,15 @@
+mod firewall;
+mod nft_source;
+
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+use firewall_protocol::{FirewallCommand, MAX_WIRE_BYTES, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, timeout};
@@ -34,11 +38,61 @@ struct Args {
     /// Каталог резервных копий конфигурации.
     #[arg(long, default_value = "/var/lib/web-socat/backups")]
     backups: PathBuf,
+    /// Каталог версионированной политики firewall.
+    #[arg(long, default_value = "/var/lib/socat-helper/firewall")]
+    firewall_state: PathBuf,
+    /// Проверенный абсолютный путь к nft.
+    #[arg(long, default_value = "/usr/sbin/nft")]
+    nft: PathBuf,
+    /// Постоянный источник правил рабочей таблицы SNB.
+    #[arg(long, default_value = "/etc/nftables/snb.nft")]
+    nft_source: PathBuf,
+    /// Состояние подтверждения источника правил.
+    #[arg(long, default_value = "/var/lib/socat-helper/nft-source")]
+    nft_source_state: PathBuf,
+    /// Юнит, который загружает /etc/nftables/snb.nft.
+    #[arg(long, default_value = "snb-nft.service")]
+    nft_source_apply_unit: String,
+    /// Таймер временных изменений исходника.
+    #[arg(long, default_value = "socat-nft-source-rollback.timer")]
+    nft_source_timer: String,
+    /// Юнит таймера автоматического отката.
+    #[arg(long, default_value = "socat-firewall-rollback.timer")]
+    firewall_timer: String,
+    /// Период подтверждения firewall, секунд.
+    #[arg(long, default_value_t = 120)]
+    firewall_confirm_seconds: i64,
+    /// Приоритет фильтра snb после известного KESL filter hook.
+    #[arg(long, default_value_t = 20)]
+    firewall_priority: i32,
+    /// Разрешить hook FORWARD на подтверждённом IP-маршрутизаторе.
+    #[arg(long)]
+    firewall_forward_enabled: bool,
+    /// Разрешить IPv6 FORWARD только при включённой маршрутизации IPv6.
+    #[arg(long)]
+    firewall_forward_ipv6_enabled: bool,
+    /// Напечатать версию протокола и завершиться.
+    #[arg(long)]
+    protocol_version: bool,
+    /// Служебная операция таймера или восстановления.
+    #[arg(long, value_enum)]
+    firewall_cli: Option<FirewallCli>,
+    /// Разрешить восстановление firewall при запуске службы.
+    #[arg(long)]
+    firewall_recover_on_start: bool,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum FirewallCli {
+    Recover,
+    Expire,
+    NftSourceExpire,
 }
 
 #[derive(Debug, Deserialize)]
 struct Request {
     action: String,
+    #[serde(default)]
     relay: String,
     #[serde(default)]
     user: String,
@@ -50,6 +104,10 @@ struct Request {
     port: Option<u16>,
     #[serde(default)]
     lines: Option<usize>,
+    #[serde(default)]
+    protocol: u16,
+    #[serde(default)]
+    firewall: Option<FirewallCommand>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -183,6 +241,8 @@ struct Response {
     ok: bool,
     message: String,
     state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firewall: Option<firewall_protocol::FirewallResult>,
 }
 
 #[derive(Debug, Serialize)]
@@ -212,15 +272,39 @@ struct Helper {
     args: Args,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     history: Mutex<()>,
+    firewall: firewall::FirewallManager,
 }
 
 impl Helper {
-    fn new(args: Args) -> Self {
-        Self {
+    fn new(args: Args) -> Result<Self> {
+        let firewall = firewall::FirewallManager::new(firewall::FirewallConfig {
+            state_dir: args.firewall_state.clone(),
+            nft: args.nft.clone(),
+            nft_source: nft_source::NftSourceConfig {
+                path: args.nft_source.clone(),
+                state_dir: args.nft_source_state.clone(),
+                apply_unit: args.nft_source_apply_unit.clone(),
+                timer_unit: args.nft_source_timer.clone(),
+                external_timer_unit: "snb-nft-rollback.timer".into(),
+                external_service_unit: "snb-nft-rollback.service".into(),
+                confirmed_file: PathBuf::from(
+                    "/var/backups/snb-nft-migration-20261205/snb.nft.known-good.txt",
+                ),
+                nft: args.nft.clone(),
+                confirm_seconds: 300,
+            },
+            timer_unit: args.firewall_timer.clone(),
+            confirm_seconds: args.firewall_confirm_seconds,
+            priority: args.firewall_priority,
+            forward_enabled: args.firewall_forward_enabled,
+            forward_ipv6_enabled: args.firewall_forward_ipv6_enabled,
+        })?;
+        Ok(Self {
             args,
             locks: Mutex::new(HashMap::new()),
             history: Mutex::new(()),
-        }
+            firewall,
+        })
     }
 
     fn relays(&self) -> Result<Vec<RelayName>> {
@@ -241,6 +325,46 @@ impl Helper {
     }
 
     async fn handle(&self, request: Request) -> Response {
+        if request.protocol != 0 {
+            let response = if request.protocol != PROTOCOL_VERSION {
+                firewall_protocol::FirewallResult {
+                    ok: false,
+                    message: format!(
+                        "несовместимый протокол панели {}; helper ожидает {}",
+                        request.protocol, PROTOCOL_VERSION
+                    ),
+                    status: self.firewall.status_public().await,
+                }
+            } else if request.action != "firewall" {
+                firewall_protocol::FirewallResult {
+                    ok: false,
+                    message: format!("неизвестное действие протокола: {}", request.action),
+                    status: self.firewall.status_public().await,
+                }
+            } else if request.user.trim().is_empty() {
+                firewall_protocol::FirewallResult {
+                    ok: false,
+                    message: "автор операции не указан".into(),
+                    status: self.firewall.status_public().await,
+                }
+            } else if let Some(command) = request.firewall {
+                self.firewall
+                    .handle(command, request.user.trim(), firewall::PeerIdentity::Panel)
+                    .await
+            } else {
+                firewall_protocol::FirewallResult {
+                    ok: false,
+                    message: "нет команды firewall".into(),
+                    status: self.firewall.status_public().await,
+                }
+            };
+            return Response {
+                ok: response.ok,
+                message: response.message.clone(),
+                state: String::new(),
+                firewall: Some(response),
+            };
+        }
         let action = request.action.as_str();
         if !matches!(
             action,
@@ -250,6 +374,7 @@ impl Helper {
                 ok: false,
                 message: format!("неизвестное действие: {action}"),
                 state: String::new(),
+                firewall: None,
             };
         }
         match self.known_relays() {
@@ -259,6 +384,7 @@ impl Helper {
                     ok: false,
                     message: format!("неизвестный профиль: {}", request.relay),
                     state: String::new(),
+                    firewall: None,
                 };
             }
             Err(error) => {
@@ -266,6 +392,7 @@ impl Helper {
                     ok: false,
                     message: format!("{error:#}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         }
@@ -280,6 +407,7 @@ impl Helper {
                 ok: false,
                 message: "операция с профилем уже выполняется".into(),
                 state: self.state(&request.relay).await,
+                firewall: None,
             };
         };
 
@@ -296,7 +424,12 @@ impl Helper {
         };
         let state = self.state(&request.relay).await;
         self.record(&request, ok, &message).await;
-        Response { ok, message, state }
+        Response {
+            ok,
+            message,
+            state,
+            firewall: None,
+        }
     }
 
     async fn save(&self, request: &Request) -> Response {
@@ -305,6 +438,7 @@ impl Helper {
                 ok: false,
                 message: "нет настроек".into(),
                 state: String::new(),
+                firewall: None,
             };
         };
         if let Err(error) = settings.validate() {
@@ -312,6 +446,7 @@ impl Helper {
                 ok: false,
                 message: format!("{error:#}"),
                 state: self.state(&request.relay).await,
+                firewall: None,
             };
         }
         let text = match tokio::fs::read_to_string(&self.args.config).await {
@@ -321,6 +456,7 @@ impl Helper {
                     ok: false,
                     message: format!("прочитать конфигурацию: {error}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         };
@@ -329,6 +465,7 @@ impl Helper {
                 ok: false,
                 message: "конфигурация изменилась, обновите форму".into(),
                 state: self.state(&request.relay).await,
+                firewall: None,
             };
         }
         let backup = match self.backup(&request.relay).await {
@@ -338,6 +475,7 @@ impl Helper {
                     ok: false,
                     message: format!("резервная копия: {error:#}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         };
@@ -348,6 +486,7 @@ impl Helper {
                     ok: false,
                     message: format!("{error:#}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         };
@@ -365,6 +504,7 @@ impl Helper {
                     ok: false,
                     message: format!("{error:#}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         };
@@ -373,6 +513,7 @@ impl Helper {
                 ok: false,
                 message: "у профиля нет файла журнала".into(),
                 state: String::new(),
+                firewall: None,
             };
         };
         let lines = request.lines.unwrap_or(200).clamp(1, 2000);
@@ -381,11 +522,13 @@ impl Helper {
                 ok: true,
                 message: format!("{path}\n{text}"),
                 state: String::new(),
+                firewall: None,
             },
             Err(error) => Response {
                 ok: false,
                 message: format!("{error:#}"),
                 state: String::new(),
+                firewall: None,
             },
         }
     }
@@ -396,6 +539,7 @@ impl Helper {
                 ok: false,
                 message: "нет порта".into(),
                 state: String::new(),
+                firewall: None,
             };
         };
         if port == 0 {
@@ -403,6 +547,7 @@ impl Helper {
                 ok: false,
                 message: "порт должен быть 1..65535".into(),
                 state: String::new(),
+                firewall: None,
             };
         }
         let text = match tokio::fs::read_to_string(&self.args.config).await {
@@ -412,6 +557,7 @@ impl Helper {
                     ok: false,
                     message: format!("прочитать конфигурацию: {error}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         };
@@ -420,6 +566,7 @@ impl Helper {
                 ok: false,
                 message: "конфигурация изменилась, обновите страницу".into(),
                 state: self.state(&request.relay).await,
+                firewall: None,
             };
         }
         let edited = match set_port(&text, &request.relay, port) {
@@ -429,6 +576,7 @@ impl Helper {
                     ok: false,
                     message: format!("{error:#}"),
                     state: self.state(&request.relay).await,
+                    firewall: None,
                 };
             }
         };
@@ -439,6 +587,7 @@ impl Helper {
                     ok: false,
                     message: format!("резервная копия: {error:#}"),
                     state: String::new(),
+                    firewall: None,
                 };
             }
         };
@@ -451,6 +600,7 @@ impl Helper {
                 ok: false,
                 message: format!("запись конфигурации: {error:#}"),
                 state: String::new(),
+                firewall: None,
             };
         }
         if let Err(error) = self.config_check().await {
@@ -461,6 +611,7 @@ impl Helper {
                 ok: false,
                 message,
                 state: self.state(&request.relay).await,
+                firewall: None,
             };
         }
         let unit = format!("{}{}.service", self.args.unit_prefix, request.relay);
@@ -494,6 +645,7 @@ impl Helper {
                     ok: false,
                     message,
                     state: self.state(&request.relay).await,
+                    firewall: None,
                 };
             }
         }
@@ -509,6 +661,7 @@ impl Helper {
             ok: true,
             message,
             state: self.state(&request.relay).await,
+            firewall: None,
         }
     }
 
@@ -726,14 +879,49 @@ impl Helper {
 }
 
 async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
+    let peer = match stream.peer_cred() {
+        Ok(cred) => cred,
+        Err(error) => {
+            eprintln!("peer credentials: {error}");
+            return;
+        }
+    };
+    let expected_uid = match panel_uid() {
+        Ok(uid) => uid,
+        Err(error) => {
+            eprintln!("uid панели: {error:#}");
+            return;
+        }
+    };
+    if peer.uid() != expected_uid {
+        let response = Response {
+            ok: false,
+            message: format!("доступ запрещён для UID {}", peer.uid()),
+            state: String::new(),
+            firewall: None,
+        };
+        let (_, mut write) = stream.into_split();
+        let mut body = serde_json::to_vec(&response).unwrap_or_default();
+        body.push(b'\n');
+        let _ = write.write_all(&body).await;
+        let _ = write.flush().await;
+        return;
+    }
     let (read, mut write) = stream.into_split();
-    let mut reader = BufReader::new(read);
+    let mut reader = BufReader::new(read).take((MAX_WIRE_BYTES + 1) as u64);
     let mut line = String::new();
     let response = match timeout(Duration::from_secs(5), reader.read_line(&mut line)).await {
         Ok(Ok(0)) | Err(_) => Response {
             ok: false,
             message: "пустой запрос".into(),
             state: String::new(),
+            firewall: None,
+        },
+        Ok(Ok(_)) if line.len() > MAX_WIRE_BYTES => Response {
+            ok: false,
+            message: format!("запрос больше {} KiB", MAX_WIRE_BYTES / 1024),
+            state: String::new(),
+            firewall: None,
         },
         Ok(Ok(_)) => match serde_json::from_str::<Request>(line.trim()) {
             Ok(request) => helper.handle(request).await,
@@ -741,18 +929,41 @@ async fn serve_connection(helper: Arc<Helper>, stream: UnixStream) {
                 ok: false,
                 message: format!("некорректный запрос: {error}"),
                 state: String::new(),
+                firewall: None,
             },
         },
         Ok(Err(error)) => Response {
             ok: false,
             message: format!("чтение запроса: {error}"),
             state: String::new(),
+            firewall: None,
         },
     };
     let mut body = serde_json::to_vec(&response).unwrap_or_default();
+    if body.len() > MAX_WIRE_BYTES {
+        body = serde_json::to_vec(&Response {
+            ok: false,
+            message: format!("ответ helper больше {} KiB", MAX_WIRE_BYTES / 1024),
+            state: String::new(),
+            firewall: None,
+        })
+        .unwrap_or_default();
+    }
     body.push(b'\n');
     let _ = write.write_all(&body).await;
     let _ = write.flush().await;
+}
+
+fn panel_uid() -> Result<u32> {
+    let passwd = std::fs::read_to_string("/etc/passwd").context("прочитать /etc/passwd")?;
+    passwd
+        .lines()
+        .find_map(|line| {
+            let fields: Vec<_> = line.split(':').collect();
+            (fields.len() > 2 && fields[0] == "web-socat").then(|| fields[2].parse::<u32>().ok())
+        })
+        .flatten()
+        .context("пользователь web-socat не найден")
 }
 
 async fn tail(path: &Path, lines: usize) -> Result<String> {
@@ -804,10 +1015,10 @@ fn set_port(text: &str, relay: &str, port: u16) -> Result<String> {
         let name = table.get("name").and_then(|name| name.as_str());
         let current = table.get("listen").and_then(|listen| listen.as_str());
         if name != Some(relay) {
-            if let Some(current) = current {
-                if current.rsplit(':').next() == Some(port.to_string().as_str()) {
-                    bail!("порт {port} уже занят профилем {}", name.unwrap_or("?"));
-                }
+            if let Some(current) = current
+                && current.rsplit(':').next() == Some(port.to_string().as_str())
+            {
+                bail!("порт {port} уже занят профилем {}", name.unwrap_or("?"));
             }
         } else {
             listen = current.map(str::to_owned);
@@ -891,13 +1102,30 @@ fn prepare_socket(path: &Path) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    prepare_socket(&args.socket)?;
-    let listener = UnixListener::bind(&args.socket)
-        .with_context(|| format!("слушать {}", args.socket.display()))?;
-    std::fs::set_permissions(&args.socket, std::fs::Permissions::from_mode(0o660))
-        .with_context(|| format!("права на {}", args.socket.display()))?;
-
-    let helper = Arc::new(Helper::new(args));
+    if args.protocol_version {
+        println!("{PROTOCOL_VERSION}");
+        return Ok(());
+    }
+    if let Some(command) = args.firewall_cli {
+        let helper = Helper::new(args)?;
+        let message = match command {
+            FirewallCli::Recover => helper.firewall.recover_on_start().await?,
+            FirewallCli::Expire => helper.firewall.expire_from_timer().await?,
+            FirewallCli::NftSourceExpire => helper.firewall.expire_nft_source().await?,
+        };
+        println!("{message}");
+        return Ok(());
+    }
+    let helper = Arc::new(Helper::new(args)?);
+    if helper.args.firewall_recover_on_start {
+        let message = helper.firewall.recover_on_start().await?;
+        eprintln!("firewall: {message}");
+    }
+    prepare_socket(&helper.args.socket)?;
+    let listener = UnixListener::bind(&helper.args.socket)
+        .with_context(|| format!("слушать {}", helper.args.socket.display()))?;
+    std::fs::set_permissions(&helper.args.socket, std::fs::Permissions::from_mode(0o660))
+        .with_context(|| format!("права на {}", helper.args.socket.display()))?;
     let socket_path = helper.args.socket.clone();
     let shutdown = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -938,8 +1166,25 @@ mod tests {
             timeout_ms: 1000,
             socat: PathBuf::from("/bin/false"),
             backups: std::env::temp_dir().join(format!("sh-bak-{}-{seq}", std::process::id())),
+            firewall_state: std::env::temp_dir()
+                .join(format!("sh-firewall-{}-{seq}", std::process::id())),
+            nft: PathBuf::from("/usr/sbin/nft"),
+            nft_source: std::env::temp_dir()
+                .join(format!("sh-nft-source-{}-{seq}.nft", std::process::id())),
+            nft_source_state: std::env::temp_dir()
+                .join(format!("sh-nft-source-state-{}-{seq}", std::process::id())),
+            nft_source_apply_unit: "test-snb-nft.service".into(),
+            nft_source_timer: "test-nft-source.timer".into(),
+            firewall_timer: "test-firewall.timer".into(),
+            firewall_confirm_seconds: 120,
+            firewall_priority: 20,
+            firewall_forward_enabled: false,
+            firewall_forward_ipv6_enabled: false,
+            protocol_version: false,
+            firewall_cli: None,
+            firewall_recover_on_start: false,
         };
-        (Helper::new(args), config)
+        (Helper::new(args).unwrap(), config)
     }
 
     #[tokio::test]
@@ -973,6 +1218,8 @@ mod tests {
                 settings: None,
                 port: None,
                 lines: None,
+                protocol: 0,
+                firewall: None,
             })
             .await;
         assert!(!response.ok);
@@ -992,6 +1239,8 @@ mod tests {
                 settings: None,
                 port: None,
                 lines: None,
+                protocol: 0,
+                firewall: None,
             })
             .await;
         assert!(!response.ok);
@@ -1169,6 +1418,8 @@ mod tests {
                 settings: Some(settings()),
                 port: None,
                 lines: None,
+                protocol: 0,
+                firewall: None,
             })
             .await;
         assert!(!response.ok);
@@ -1188,6 +1439,8 @@ mod tests {
                 settings: None,
                 port: None,
                 lines: None,
+                protocol: 0,
+                firewall: None,
             })
             .await;
         assert!(!response.ok);
@@ -1208,6 +1461,8 @@ mod tests {
                 settings: None,
                 port: None,
                 lines: None,
+                protocol: 0,
+                firewall: None,
             })
             .await;
         assert!(!response.ok);

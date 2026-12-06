@@ -2,6 +2,8 @@
 # Скопируйте в /etc/web-socat/config.toml, права 0640, владелец root:web-socat.
 
 listen = "0.0.0.0:8443"
+# Если запросы приходят без Host/authority, укажите точный HTTPS origin панели.
+# public_origin = "https://firewall.example.org"
 relays_config = "/etc/socat-rust/relays.toml"
 stats_dir = "/run/socat-rust"
 tls_certificate = "/etc/web-socat/tls/cert.pem"

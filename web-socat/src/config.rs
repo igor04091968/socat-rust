@@ -45,6 +45,9 @@ pub struct User {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub listen: String,
+    /// Canonical browser origin used only when the HTTP request has no Host/authority.
+    #[serde(default)]
+    pub public_origin: Option<String>,
     pub relays_config: PathBuf,
     #[serde(default = "default_stats_dir")]
     pub stats_dir: PathBuf,
@@ -66,6 +69,8 @@ pub struct Config {
     pub user: Vec<User>,
     #[serde(default = "default_allowed_networks")]
     pub allowed_networks: Vec<IpNet>,
+    #[serde(default = "default_firewall_timeout_ms")]
+    pub firewall_timeout_ms: u64,
 }
 
 fn default_allowed_networks() -> Vec<IpNet> {
@@ -103,6 +108,10 @@ fn default_history_limit() -> usize {
     200
 }
 
+fn default_firewall_timeout_ms() -> u64 {
+    5_000
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -116,6 +125,27 @@ impl Config {
     fn validate(&self) -> Result<()> {
         if self.user.is_empty() {
             bail!("в конфигурации нет ни одного пользователя");
+        }
+        if let Some(origin) = self.public_origin.as_deref() {
+            let Some(authority_text) = origin.strip_prefix("https://") else {
+                bail!("public_origin должен быть вида https://host[:port] без пути");
+            };
+            if authority_text.is_empty()
+                || authority_text
+                    .bytes()
+                    .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b'@'))
+            {
+                bail!("public_origin должен быть вида https://host[:port] без пути");
+            }
+            let parsed: axum::http::Uri = origin
+                .parse()
+                .context("public_origin должен быть HTTPS origin без пути")?;
+            let Some(authority) = parsed.authority() else {
+                bail!("public_origin должен содержать authority");
+            };
+            if parsed.scheme_str() != Some("https") || authority.as_str().is_empty() {
+                bail!("public_origin должен быть вида https://host[:port] без пути");
+            }
         }
         let mut names = HashSet::new();
         for user in &self.user {
@@ -147,6 +177,9 @@ impl Config {
         if self.allowed_networks.is_empty() {
             bail!("allowed_networks пуст: панель будет недоступна");
         }
+        if self.firewall_timeout_ms == 0 {
+            bail!("firewall_timeout_ms должен быть положительным");
+        }
         Ok(())
     }
 
@@ -162,6 +195,7 @@ mod tests {
     fn base() -> Config {
         Config {
             listen: "127.0.0.1:8443".into(),
+            public_origin: None,
             relays_config: "/etc/socat-rust/relays.toml".into(),
             stats_dir: "/run/socat-rust".into(),
             tls_certificate: "c.pem".into(),
@@ -173,6 +207,7 @@ mod tests {
             history_file: "/var/lib/web-socat/history.jsonl".into(),
             history_limit: 200,
             allowed_networks: default_allowed_networks(),
+            firewall_timeout_ms: 5_000,
             user: vec![User {
                 name: "adm".into(),
                 role: Role::Admin,

@@ -623,8 +623,10 @@ mod tests {
 
     #[test]
     fn invalid_configuration_is_rejected() {
-        let mut c = Config::default();
-        c.period_seconds = 0;
+        let mut c = Config {
+            period_seconds: 0,
+            ..Config::default()
+        };
         assert!(c.validate().is_err());
         c.period_seconds = 900;
         c.min_samples = 513;

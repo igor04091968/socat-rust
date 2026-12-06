@@ -21,7 +21,7 @@ pub struct App {
 pub type Shared = Arc<App>;
 
 pub fn router(app: Shared) -> Router {
-    Router::new()
+    let protected = Router::new()
         .route("/", get(index))
         .route("/login", get(login_form).post(login))
         .route("/logout", post(logout))
@@ -32,6 +32,9 @@ pub fn router(app: Shared) -> Router {
         .route("/log/{name}", get(log_view))
         .route("/history", get(history))
         .route("/healthz", get(healthz))
+        .merge(crate::firewall_ui::router());
+    Router::new()
+        .merge(protected)
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .with_state(app)
 }
@@ -66,7 +69,7 @@ pub fn redirect(location: &str) -> Response {
     Redirect::to(location).into_response()
 }
 
-fn encode(value: &str) -> String {
+pub(crate) fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
         match byte {
@@ -79,12 +82,12 @@ fn encode(value: &str) -> String {
     out
 }
 
-fn flash_location(message: &str, error: bool) -> String {
+pub(crate) fn flash_location(message: &str, error: bool) -> String {
     let key = if error { "err" } else { "msg" };
     format!("/?{key}={}", encode(message))
 }
 
-fn escape(value: &str) -> String {
+pub(crate) fn escape(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -108,6 +111,7 @@ header h1 { font-size:17px; margin:0; font-weight:600; }
 header .spacer { flex:1; }
 header .who { opacity:.85; font-size:13px; }
 main { padding:20px; max-width:1100px; margin:0 auto; }
+main.nft-source-page { max-width:min(1600px, 100vw); }
 table { width:100%; border-collapse:collapse; background:#fff; border:1px solid #d0d7de; border-radius:8px; overflow:hidden; }
 th, td { text-align:left; padding:9px 12px; border-bottom:1px solid #eaeef2; vertical-align:top; }
 th { background:#f6f8fa; font-size:12px; text-transform:uppercase; letter-spacing:.04em; color:#57606a; }
@@ -138,9 +142,15 @@ td.actions button.stop { color:var(--bad); }
 td.actions a.edit { margin-right:8px; }
 td.actions form.port input { width:64px; padding:3px 5px; border:1px solid #d0d7de; border-radius:6px; font:inherit; font-size:13px; }
 form.edit { max-width:620px; background:#fff; padding:20px; border:1px solid #d0d7de; border-radius:10px; }
+form.nft-source-editor { max-width:none; }
 form.edit label { display:block; margin:12px 0 4px; font-size:13px; font-weight:600; }
-form.edit input[type=text], form.edit input[type=number], form.edit textarea { width:100%; padding:7px; border:1px solid #d0d7de; border-radius:6px; font:inherit; }
+form.edit input[type=text], form.edit input[type=number], form.edit input[type=file], form.edit textarea { width:100%; padding:7px; border:1px solid #d0d7de; border-radius:6px; font:inherit; }
 form.edit textarea { min-height:70px; font-family:ui-monospace, monospace; font-size:13px; }
+form.nft-source-editor textarea { height:72vh; min-height:360px; max-height:900px; resize:both; }
+.nft-auto-rollback { display:flex; align-items:center; gap:8px; margin:14px 0; }
+form.nft-source-editor fieldset.nft-rule-add { margin:14px 0 18px; }
+form.nft-source-editor fieldset.nft-tcpudp-fields .row { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; }
+@media (max-width:720px) { form.nft-source-editor fieldset.nft-tcpudp-fields .row { grid-template-columns:repeat(2,minmax(0,1fr)); } }
 form.edit .hint { font-size:12px; color:var(--idle); margin-top:3px; }
 form.edit .row { display:flex; gap:14px; }
 form.edit .row > div { flex:1; }
@@ -171,7 +181,7 @@ fn page_refresh(title: &str, body: &str, seconds: &str) -> Html<String> {
     ))
 }
 
-fn page(title: &str, body: &str) -> Html<String> {
+pub(crate) fn page(title: &str, body: &str) -> Html<String> {
     Html(format!(
         "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -350,12 +360,12 @@ fn row(view: &RelayView, role: Role, revision: Option<&str>) -> String {
         label = view.service.label(),
         dest_class = view.destination.class(),
         dest = escape(&view.destination.label()),
-        inbound = format!(
+        inbound = format_args!(
             "{}{}",
             tls_badge(&view.inbound_tls),
             cert_hint(view.cert_note.as_ref())
         ),
-        outbound = tls_badge(&view.outbound_tls),
+        outbound = format_args!("{}", tls_badge(&view.outbound_tls)),
     )
 }
 
@@ -468,7 +478,11 @@ struct PortForm {
     port: u16,
 }
 
-fn same_origin(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+pub(crate) fn same_origin(
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+    public_origin: Option<&str>,
+) -> bool {
     let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -479,10 +493,42 @@ fn same_origin(headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
         .or_else(|| uri.authority().map(|authority| authority.as_str()));
-    let Some(host) = host else {
+    let Some(origin) = origin.strip_prefix("https://") else {
         return false;
     };
-    origin == format!("https://{host}")
+    let Some(origin) = parse_authority(origin) else {
+        return false;
+    };
+    let host = match host {
+        Some(host) => match parse_authority(host) {
+            Some(host) => host,
+            None => return false,
+        },
+        None => {
+            let Some(public_origin) =
+                public_origin.and_then(|value| value.strip_prefix("https://"))
+            else {
+                return false;
+            };
+            let Some(public_origin) = parse_authority(public_origin) else {
+                return false;
+            };
+            public_origin
+        }
+    };
+    origin.host().eq_ignore_ascii_case(host.host())
+        && origin.port_u16().unwrap_or(443) == host.port_u16().unwrap_or(443)
+}
+
+fn parse_authority(value: &str) -> Option<axum::http::uri::Authority> {
+    if value.is_empty()
+        || value
+            .bytes()
+            .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b'@'))
+    {
+        return None;
+    }
+    value.parse().ok()
 }
 
 async fn action(
@@ -506,7 +552,7 @@ async fn action(
         )
             .into_response();
     }
-    if !same_origin(&headers, &uri) {
+    if !same_origin(&headers, &uri, app.config.public_origin.as_deref()) {
         return redirect(&flash_location("Запрос с чужого источника", true));
     }
     if !matches!(form.action.as_str(), "start" | "stop" | "restart") {
@@ -565,7 +611,7 @@ async fn port(
     if !session.role.at_least(Role::Operator) {
         return forbidden();
     }
-    if !same_origin(&headers, &uri) {
+    if !same_origin(&headers, &uri, app.config.public_origin.as_deref()) {
         return redirect(&flash_location("Запрос с чужого источника", true));
     }
     if form.port == 0 {
@@ -791,7 +837,8 @@ mod tests {
     fn same_origin_accepts_matching() {
         assert!(same_origin(
             &headers(Some("https://panel:8443"), Some("panel:8443")),
-            &"/".parse().unwrap()
+            &"/".parse().unwrap(),
+            None,
         ));
     }
 
@@ -833,7 +880,8 @@ mod tests {
         let uri: axum::http::Uri = "https://panel:8443/save".parse().unwrap();
         assert!(same_origin(
             &headers(Some("https://panel:8443"), None),
-            &uri
+            &uri,
+            None,
         ));
     }
 
@@ -841,7 +889,8 @@ mod tests {
     fn same_origin_rejects_foreign() {
         assert!(!same_origin(
             &headers(Some("https://evil"), Some("panel:8443")),
-            &"/".parse().unwrap()
+            &"/".parse().unwrap(),
+            None,
         ));
     }
 
@@ -849,7 +898,8 @@ mod tests {
     fn same_origin_allows_missing_origin() {
         assert!(same_origin(
             &headers(None, Some("panel:8443")),
-            &"/".parse().unwrap()
+            &"/".parse().unwrap(),
+            None,
         ));
     }
 
@@ -857,7 +907,8 @@ mod tests {
     fn same_origin_requires_host() {
         assert!(!same_origin(
             &headers(Some("https://panel"), None),
-            &"/".parse().unwrap()
+            &"/".parse().unwrap(),
+            None,
         ));
     }
 
@@ -971,7 +1022,7 @@ mod tests {
     }
 }
 
-fn forbidden() -> Response {
+pub(crate) fn forbidden() -> Response {
     (
         StatusCode::FORBIDDEN,
         page(
@@ -1028,6 +1079,7 @@ fn options(values: &[(&str, &str)], current: &str) -> String {
         .collect()
 }
 
+#[allow(clippy::result_large_err)]
 fn relay_or_redirect(app: &App, name: &str) -> Result<state::RawRelay, Response> {
     let relays = state::load_relays(&app.config.relays_config).map_err(|error| {
         redirect(&flash_location(
@@ -1255,9 +1307,9 @@ fn tls_settings(
     Ok((inbound, outbound))
 }
 
-fn number<T: std::str::FromStr>(value: &str, field: &str, min: T, max: T) -> Result<T, String>
+fn number<T>(value: &str, field: &str, min: T, max: T) -> Result<T, String>
 where
-    T: PartialOrd + std::fmt::Display,
+    T: std::str::FromStr + PartialOrd + std::fmt::Display,
 {
     let parsed: T = value
         .trim()
@@ -1325,7 +1377,7 @@ async fn save(
         return forbidden();
     }
     let edit = format!("/edit/{}", encode(&form.relay));
-    if !same_origin(&headers, &uri) {
+    if !same_origin(&headers, &uri, app.config.public_origin.as_deref()) {
         return redirect(&format!(
             "{edit}?err={}",
             encode("Запрос с чужого источника")

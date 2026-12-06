@@ -1,0 +1,24 @@
+[Unit]
+Description=Проверка срока подтверждения политики SNB firewall
+After=socat-helper.service
+Requires=socat-helper.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/socat-helper --firewall-cli expire
+User=root
+Group=web-socat
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/socat-helper /var/lib/web-socat /etc/socat-rust

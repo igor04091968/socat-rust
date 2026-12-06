@@ -1,0 +1,10 @@
+[Unit]
+Description=Таймер автоматического отката SNB nft source
+
+[Timer]
+OnActiveSec=5min
+AccuracySec=1s
+Unit=socat-nft-source-rollback.service
+
+[Install]
+WantedBy=timers.target

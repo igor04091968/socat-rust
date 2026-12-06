@@ -1,0 +1,12 @@
+[Unit]
+Description=Автоматический откат неподтверждённой политики SNB firewall
+After=socat-helper.service
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=5s
+AccuracySec=1s
+Unit=socat-firewall-rollback.service
+
+[Install]
+WantedBy=timers.target

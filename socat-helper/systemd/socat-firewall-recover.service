@@ -1,0 +1,26 @@
+[Unit]
+Description=Восстановление подтверждённой политики SNB firewall после загрузки
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target socat-helper.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/socat-helper --firewall-cli recover
+User=root
+Group=web-socat
+CapabilityBoundingSet=CAP_NET_ADMIN
+AmbientCapabilities=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+RestrictNamespaces=yes
+LockPersonality=yes
+ReadWritePaths=/var/lib/socat-helper /var/lib/web-socat /etc/socat-rust
