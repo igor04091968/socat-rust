@@ -124,9 +124,13 @@ struct SourceRuleAddForm {
     #[serde(default)]
     dnat_address: String,
     #[serde(default)]
+    dnat_port: String,
+    #[serde(default)]
     snat: bool,
     #[serde(default)]
     snat_address: String,
+    #[serde(default)]
+    snat_port: String,
 }
 
 #[derive(Deserialize)]
@@ -631,17 +635,22 @@ fn nft_source_page_body(
 <label for=\"nft-rule-action\">Действие</label><select id=\"nft-rule-action\" name=\"rule_action\">\
 <option value=\"accept\">Разрешить</option><option value=\"drop\">Запретить</option>\
 <option value=\"log\">Логировать</option></select>\
-<fieldset class=\"nft-nat-fields\"><legend>Преобразование адресов (необязательно)</legend>\
+<fieldset class=\"nft-nat-fields\"><legend>Преобразование адресов и портов (необязательно)</legend>\
 <label><input id=\"nft-rule-dnat-enabled\" type=\"checkbox\" name=\"dnat\" value=\"true\"> DNAT — заменить адрес назначения</label>\
 <div id=\"nft-rule-dnat-fields\" hidden><label for=\"nft-rule-dnat-address\">Новый адрес назначения</label>\
-<input id=\"nft-rule-dnat-address\" name=\"dnat_address\" type=\"text\" inputmode=\"decimal\" maxlength=\"15\" placeholder=\"10.0.0.10\" disabled><p id=\"nft-rule-dnat-feedback\" class=\"hint\" aria-live=\"polite\"></p></div>\
+<input id=\"nft-rule-dnat-address\" name=\"dnat_address\" type=\"text\" inputmode=\"decimal\" maxlength=\"15\" placeholder=\"10.0.0.10\" disabled><p id=\"nft-rule-dnat-feedback\" class=\"hint\" aria-live=\"polite\"></p>\
+<div id=\"nft-rule-dnat-port-fields\"><label for=\"nft-rule-dnat-port\">Новый порт назначения (необязательно)</label>\
+<input id=\"nft-rule-dnat-port\" name=\"dnat_port\" type=\"text\" inputmode=\"numeric\" maxlength=\"11\" placeholder=\"8080 или 8000-8010\" disabled><p id=\"nft-rule-dnat-port-feedback\" class=\"hint\" aria-live=\"polite\"></p></div></div>\
 <label><input id=\"nft-rule-snat-enabled\" type=\"checkbox\" name=\"snat\" value=\"true\"> SNAT — заменить адрес источника</label>\
 <div id=\"nft-rule-snat-fields\" hidden><label for=\"nft-rule-snat-address\">Новый адрес источника</label>\
-<input id=\"nft-rule-snat-address\" name=\"snat_address\" type=\"text\" inputmode=\"decimal\" maxlength=\"15\" placeholder=\"10.0.0.1\" disabled><p id=\"nft-rule-snat-feedback\" class=\"hint\" aria-live=\"polite\"></p></div>\
-<p class=\"hint\">Действие выше применяется в filter-цепочке; DNAT/SNAT добавляют отдельные правила в nat. DNAT: nat_prerouting для input/forward, nat_output для output. Если DNAT направляет пакет на другой узел, выберите forward: после маршрутизации фильтр использует filter_forward. SNAT: nat_input для input (цепочка создаётся автоматически), nat_postrouting для output/forward. Укажите IPv4-адрес; порты не преобразуются. NAT-правило добавится первым в цепочке.</p></fieldset>\
+<input id=\"nft-rule-snat-address\" name=\"snat_address\" type=\"text\" inputmode=\"decimal\" maxlength=\"15\" placeholder=\"10.0.0.1\" disabled><p id=\"nft-rule-snat-feedback\" class=\"hint\" aria-live=\"polite\"></p>\
+<div id=\"nft-rule-snat-port-fields\"><label for=\"nft-rule-snat-port\">Новый порт источника (необязательно)</label>\
+<input id=\"nft-rule-snat-port\" name=\"snat_port\" type=\"text\" inputmode=\"numeric\" maxlength=\"11\" placeholder=\"40000 или 40000-40100\" disabled><p id=\"nft-rule-snat-port-feedback\" class=\"hint\" aria-live=\"polite\"></p></div></div>\
+<p class=\"hint\">Действие выше применяется в filter-цепочке; DNAT/SNAT добавляют отдельные правила в nat. DNAT: nat_prerouting для input/forward, nat_output для output. Если DNAT направляет пакет на другой узел, выберите forward: после маршрутизации фильтр использует filter_forward. SNAT: nat_input для input (цепочка создаётся автоматически), nat_postrouting для output/forward. Порт можно заменить значением или диапазоном; преобразование портов доступно только для TCP/UDP. NAT-правило добавится первым в цепочке.</p></fieldset>\
 <button type=\"submit\" formaction=\"/firewall/source/add-rule\">Добавить</button>\
 <p class=\"hint\">Новое правило добавится первым в выбранную цепочку. Для «Логировать» обработка продолжается следующими правилами. После добавления запустите проверку синтаксиса.</p></fieldset>\
 <script>(function(){{const protocol=document.getElementById('nft-rule-protocol');const fields=document.getElementById('nft-tcp-udp-fields');if(protocol&&fields){{const toggle=()=>{{const enabled=['tcp','udp'].includes(protocol.value.trim().toLowerCase());fields.hidden=!enabled;fields.querySelectorAll('input').forEach(input=>input.disabled=!enabled)}};protocol.addEventListener('input',toggle);toggle()}}const ipv4Valid=value=>{{const octets=value.trim().split('.');return octets.length===4&&octets.every(part=>part.length>0&&part.length<=3&&[...part].every(char=>char>='0'&&char<='9')&&Number(part)<=255)}};['dnat','snat'].forEach(kind=>{{const check=document.getElementById('nft-rule-'+kind+'-enabled');const group=document.getElementById('nft-rule-'+kind+'-fields');const address=document.getElementById('nft-rule-'+kind+'-address');const feedback=document.getElementById('nft-rule-'+kind+'-feedback');if(!check||!group||!address)return;const validate=()=>{{const enabled=check.checked;const value=address.value.trim();const valid=ipv4Valid(value);group.hidden=!enabled;address.disabled=!enabled;address.required=enabled;address.setCustomValidity(enabled&&!valid?'Укажите корректный IPv4-адрес':'');if(feedback)feedback.textContent=!enabled?'':!value?'Введите IPv4-адрес':valid?'IPv4-адрес корректен':'Неверный IPv4-адрес'}};check.addEventListener('change',validate);address.addEventListener('input',validate);validate()}})}})();</script>\
+<script>(function(){{const protocol=document.getElementById('nft-rule-protocol');const isTcpUdp=()=>protocol&&['tcp','udp'].includes(protocol.value.trim().toLowerCase());const validPort=value=>{{const parts=value.trim().split('-');if(parts.length>2)return false;const ports=parts.map(part=>/^[0-9]+$/.test(part)?Number(part):NaN);return ports.every(port=>Number.isInteger(port)&&port>=1&&port<=65535)&&(ports.length===1||ports[0]<=ports[1])}};['dnat','snat'].forEach(kind=>{{const check=document.getElementById('nft-rule-'+kind+'-enabled');const fields=document.getElementById('nft-rule-'+kind+'-port-fields');const port=document.getElementById('nft-rule-'+kind+'-port');const feedback=document.getElementById('nft-rule-'+kind+'-port-feedback');if(!check||!fields||!port)return;const validate=()=>{{const active=check.checked;const value=port.value.trim();const valid=!value||validPort(value);const protocolValid=!value||isTcpUdp();fields.hidden=!active;port.disabled=!active;port.setCustomValidity(active&&!protocolValid?'Преобразование портов доступно только для TCP или UDP':active&&!valid?'Укажите порт 1..65535 или возрастающий диапазон':'');if(feedback)feedback.textContent=!active||!value?'':!protocolValid?'Преобразование портов доступно только для TCP или UDP':valid?'Порт или диапазон корректен':'Неверный порт или диапазон'}};check.addEventListener('change',validate);port.addEventListener('input',validate);if(protocol)protocol.addEventListener('input',validate);validate()}})}})();</script>\
 <label for=\"nft-source\">Полный исходный файл; разрешена одна таблица <code>ip snb</code>.</label>\
 <textarea id=\"nft-source\" name=\"contents\" rows=\"48\" spellcheck=\"false\" wrap=\"off\">{contents}</textarea>\
 <button type=\"submit\">Проверить синтаксис</button></form></details>",
@@ -770,8 +779,10 @@ async fn source_add_rule(
         &form.destination_port,
         form.dnat,
         &form.dnat_address,
+        &form.dnat_port,
         form.snat,
         &form.snat_address,
+        &form.snat_port,
     ) {
         Ok((contents, chain)) => {
             let flash = format!(
@@ -812,8 +823,10 @@ fn add_simple_nft_rule(
     destination_port: &str,
     dnat: bool,
     dnat_address: &str,
+    dnat_port: &str,
     snat: bool,
     snat_address: &str,
+    snat_port: &str,
 ) -> Result<(String, String), String> {
     if contents.is_empty() || contents.len() > MAX_NFT_SOURCE_BYTES || contents.contains('\0') {
         return Err("текст исходника пуст, слишком велик или содержит NUL".into());
@@ -844,12 +857,16 @@ fn add_simple_nft_rule(
     let source_port = normalize_port_match(source_port, "порт источника")?;
     let destination_port = normalize_port_match(destination_port, "порт назначения")?;
     let dnat_address = normalize_nat_address(dnat, dnat_address, "DNAT: адрес назначения")?;
+    let dnat_port = normalize_nat_port(dnat, dnat_port, "DNAT: порт назначения")?;
     let snat_address = normalize_nat_address(snat, snat_address, "SNAT: адрес источника")?;
+    let snat_port = normalize_nat_port(snat, snat_port, "SNAT: порт источника")?;
     if !tcp_udp
         && (source_address.is_some()
             || destination_address.is_some()
             || source_port.is_some()
-            || destination_port.is_some())
+            || destination_port.is_some()
+            || dnat_port.is_some()
+            || snat_port.is_some())
     {
         return Err("адреса и порты можно задать только для TCP или UDP".into());
     }
@@ -924,8 +941,27 @@ fn add_simple_nft_rule(
     if let Some(port) = source_port.as_deref() {
         filter_matches.push_str(&format!(" {protocol} sport {port}"));
     }
-    if let Some(port) = destination_port.as_deref() {
+    if let Some(port) = dnat_port.as_deref().or(destination_port.as_deref()) {
         filter_matches.push_str(&format!(" {protocol} dport {port}"));
+    }
+    let mut snat_matches = String::new();
+    if !protocol.is_empty() {
+        snat_matches.push_str(&format!(" ip protocol {protocol}"));
+    }
+    if let Some(address) = source_address.as_deref() {
+        snat_matches.push_str(&format!(" ip saddr {address}"));
+    }
+    if let Some(address) = destination_address.as_deref() {
+        snat_matches.push_str(&format!(
+            " ip daddr {}",
+            dnat_address.as_deref().unwrap_or(address)
+        ));
+    }
+    if let Some(port) = source_port.as_deref() {
+        snat_matches.push_str(&format!(" {protocol} sport {port}"));
+    }
+    if let Some(port) = dnat_port.as_deref().or(destination_port.as_deref()) {
+        snat_matches.push_str(&format!(" {protocol} dport {port}"));
     }
     let rule = format!(
         "add rule ip snb {chain}{filter_matches} {verdict} comment \"SNB web {label} {comment}\""
@@ -934,6 +970,7 @@ fn add_simple_nft_rule(
 
     let mut touched_chains = vec![chain];
     if let Some(address) = dnat_address {
+        let target = nat_target(&address, dnat_port.as_deref());
         let nat_chain = if direction == "output" {
             "nat_output"
         } else {
@@ -943,12 +980,13 @@ fn add_simple_nft_rule(
             &mut lines,
             nat_chain,
             format!(
-                "add rule ip snb {nat_chain}{matches} counter dnat ip to {address} comment \"SNB web {label} dnat\""
+                "add rule ip snb {nat_chain}{matches} counter dnat ip to {target} comment \"SNB web {label} dnat\""
             ),
         )?;
         touched_chains.push(nat_chain);
     }
     if let Some(address) = snat_address {
+        let target = nat_target(&address, snat_port.as_deref());
         let nat_chain = match direction {
             "input" => "nat_input",
             "output" | "forward" => "nat_postrouting",
@@ -961,7 +999,7 @@ fn add_simple_nft_rule(
             &mut lines,
             nat_chain,
             format!(
-                "add rule ip snb {nat_chain}{matches} counter snat ip to {address} comment \"SNB web {label} snat\""
+                "add rule ip snb {nat_chain}{snat_matches} counter snat ip to {target} comment \"SNB web {label} snat\""
             ),
         )?;
         touched_chains.push(nat_chain);
@@ -989,6 +1027,17 @@ fn normalize_nat_address(
         .parse::<std::net::Ipv4Addr>()
         .map(|address| Some(address.to_string()))
         .map_err(|_| format!("{field}: укажите корректный IPv4-адрес"))
+}
+
+fn normalize_nat_port(enabled: bool, value: &str, field: &str) -> Result<Option<String>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    normalize_port_match(value, field)
+}
+
+fn nat_target(address: &str, port: Option<&str>) -> String {
+    port.map_or_else(|| address.to_owned(), |port| format!("{address}:{port}"))
 }
 
 fn insert_nft_rule_after_chain(
