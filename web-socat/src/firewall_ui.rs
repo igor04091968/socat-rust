@@ -682,8 +682,8 @@ fn nft_source_page_body(
 <label for=\"nft-rule-action\">Действие</label><select id=\"nft-rule-action\" name=\"rule_action\">\
 <option value=\"accept\">Разрешить</option><option value=\"drop\">Запретить</option>\
 <option value=\"log\">Логировать</option></select>\
-<label for=\"nft-rule-comment\">Описание правила</label><input id=\"nft-rule-comment\" name=\"rule_comment\" type=\"text\" maxlength=\"128\" required placeholder=\"Например: доступ сервера обновлений\">\
-<p class=\"hint\">Текст сохранится как nft-комментарий правила; не более 128 байт.</p>\
+<label for=\"nft-rule-comment\">Описание правила (необязательно)</label><input id=\"nft-rule-comment\" name=\"rule_comment\" type=\"text\" maxlength=\"128\" placeholder=\"Например: доступ сервера обновлений\">\
+<p class=\"hint\">Пустое поле оставит автоматически сформированный комментарий. Максимум 128 байт.</p>\
 <fieldset class=\"nft-nat-fields\"><legend>Преобразование адресов и портов (необязательно)</legend>\
 <label><input id=\"nft-rule-dnat-enabled\" type=\"checkbox\" name=\"dnat\" value=\"true\"> DNAT — заменить адрес назначения</label>\
 <div id=\"nft-rule-dnat-fields\" hidden><label for=\"nft-rule-dnat-address\">Новый адрес назначения</label>\
@@ -905,10 +905,10 @@ fn add_simple_nft_rule(
     if contents.is_empty() || contents.len() > MAX_NFT_SOURCE_BYTES || contents.contains('\0') {
         return Err("текст исходника пуст, слишком велик или содержит NUL".into());
     }
-    let chain = match direction {
-        "input" => "filter_input",
-        "output" => "filter_output",
-        "forward" => "filter_forward",
+    let (chain, label) = match direction {
+        "input" => ("filter_input", "input"),
+        "output" => ("filter_output", "output"),
+        "forward" => ("filter_forward", "forward"),
         _ => return Err("неизвестное направление".into()),
     };
     let owner_uid = normalize_owner_uid(direction, owner_uid, available_users)?;
@@ -946,10 +946,10 @@ fn add_simple_nft_rule(
         return Err("адреса и порты можно задать только для TCP или UDP".into());
     }
     let nft_comment = quote_nft_comment(rule_comment)?;
-    let verdict = match action {
-        "accept" => "counter accept",
-        "drop" => "counter drop",
-        "log" => "counter log prefix \"SNB web rule \" level info",
+    let (verdict, action_label) = match action {
+        "accept" => ("counter accept", "allow"),
+        "drop" => ("counter drop", "drop"),
+        "log" => ("counter log prefix \"SNB web rule \" level info", "log"),
         _ => return Err("неизвестное действие".into()),
     };
 
@@ -1072,7 +1072,11 @@ fn add_simple_nft_rule(
     append_interface_match(&mut snat_matches, "iifname", input_interface.as_deref());
     append_interface_match(&mut snat_matches, "oifname", output_interface.as_deref());
     append_owner_match(&mut snat_matches, owner_uid);
-    let rule = format!("add rule ip snb {chain}{filter_matches} {verdict} comment {nft_comment}");
+    let filter_comment = nft_comment
+        .clone()
+        .unwrap_or_else(|| format!("\"SNB web {label} {action_label}\""));
+    let rule =
+        format!("add rule ip snb {chain}{filter_matches} {verdict} comment {filter_comment}");
     lines.insert(chain_indices[0] + 1, rule);
 
     let mut touched_chains = vec![chain];
@@ -1083,11 +1087,14 @@ fn add_simple_nft_rule(
         } else {
             "nat_prerouting"
         };
+        let nat_comment = nft_comment
+            .clone()
+            .unwrap_or_else(|| format!("\"SNB web {label} dnat\""));
         insert_nft_rule_after_chain(
             &mut lines,
             nat_chain,
             format!(
-                "add rule ip snb {nat_chain}{matches} counter dnat ip to {target} comment {nft_comment}"
+                "add rule ip snb {nat_chain}{matches} counter dnat ip to {target} comment {nat_comment}"
             ),
         )?;
         touched_chains.push(nat_chain);
@@ -1102,11 +1109,14 @@ fn add_simple_nft_rule(
         if nat_chain == "nat_input" {
             ensure_nat_input_chain(&mut lines)?;
         }
+        let nat_comment = nft_comment
+            .clone()
+            .unwrap_or_else(|| format!("\"SNB web {label} snat\""));
         insert_nft_rule_after_chain(
             &mut lines,
             nat_chain,
             format!(
-                "add rule ip snb {nat_chain}{snat_matches} counter snat ip to {target} comment {nft_comment}"
+                "add rule ip snb {nat_chain}{snat_matches} counter snat ip to {target} comment {nat_comment}"
             ),
         )?;
         touched_chains.push(nat_chain);
@@ -1180,10 +1190,10 @@ fn local_system_users() -> Vec<(u32, String)> {
     users
 }
 
-fn quote_nft_comment(value: &str) -> Result<String, String> {
+fn quote_nft_comment(value: &str) -> Result<Option<String>, String> {
     let value = value.trim();
     if value.is_empty() {
-        return Err("укажите назначение правила".into());
+        return Ok(None);
     }
     if value.len() > 128 {
         return Err("комментарий nft не должен превышать 128 байт UTF-8".into());
@@ -1191,10 +1201,10 @@ fn quote_nft_comment(value: &str) -> Result<String, String> {
     if value.chars().any(char::is_control) {
         return Err("комментарий не должен содержать управляющие символы".into());
     }
-    Ok(format!(
+    Ok(Some(format!(
         "\"{}\"",
         value.replace('\\', "\\\\").replace('"', "\\\"")
-    ))
+    )))
 }
 
 fn normalize_owner_uid(
