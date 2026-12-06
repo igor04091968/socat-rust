@@ -8,8 +8,8 @@ FIREWALL_STATE_DIR=/var/lib/socat-helper/firewall
 NFT_SOURCE_STATE_DIR=/var/lib/socat-helper/nft-source
 BACKUP_ROOT=/var/backups/snb-firewall-install
 PRIORITY=20
-FORWARD=0
-FORWARD_IPV6=0
+FORWARD=auto
+FORWARD_IPV6=auto
 DRY_RUN=0
 CHANGES_STARTED=0
 SUCCESS=0
@@ -19,9 +19,9 @@ fail() { echo "ошибка: $*" >&2; exit 1; }
 usage() {
     cat <<'EOF'
 Установка firewall-функции в существующую панель web-socat.
-  install-firewall-only-package.sh [--priority N] [--enable-forward]
-                                  [--enable-forward-ipv6] [--dry-run]
-FORWARD по умолчанию выключен. IPv6 forwarding требует --enable-forward.
+  install-firewall-only-package.sh [--priority N] [--enable-forward|--disable-forward]
+                                  [--enable-forward-ipv6|--disable-forward-ipv6] [--dry-run]
+По умолчанию сохраняются текущие FORWARD-настройки helper-службы.
 EOF
 }
 
@@ -29,7 +29,9 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --priority) [ "$#" -ge 2 ] || fail "для --priority нужно число"; PRIORITY=$2; shift 2 ;;
         --enable-forward) FORWARD=1; shift ;;
+        --disable-forward) FORWARD=0; shift ;;
         --enable-forward-ipv6) FORWARD_IPV6=1; shift ;;
+        --disable-forward-ipv6) FORWARD_IPV6=0; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; fail "неизвестный параметр: $1" ;;
@@ -44,7 +46,6 @@ if [ "$PRIORITY" -ge -999 ] && [ "$PRIORITY" -le 999 ]; then
 else
     fail "priority должен быть в диапазоне -999..999"
 fi
-[ "$FORWARD_IPV6" -eq 0 ] || [ "$FORWARD" -eq 1 ] || fail "IPv6 forwarding требует --enable-forward"
 [ "$(id -u)" -eq 0 ] || fail "запускать от root"
 [ "$(uname -m)" = x86_64 ] || fail "пакет собран только для x86_64"
 
@@ -72,6 +73,14 @@ systemctl is-active --quiet web-socat.service || fail "web-socat.service дол�
 systemctl is-active --quiet socat-helper.service || fail "socat-helper.service должен быть active"
 web_exec=$(systemctl show -p ExecStart --value web-socat.service)
 case "$web_exec" in *"/usr/local/sbin/web-socat"*) ;; *) fail "web-socat.service не запускает /usr/local/sbin/web-socat" ;; esac
+helper_exec=$(systemctl show -p ExecStart --value socat-helper.service)
+if [ "$FORWARD" = auto ]; then
+    case "$helper_exec" in *--firewall-forward-enabled*) FORWARD=1 ;; *) FORWARD=0 ;; esac
+fi
+if [ "$FORWARD_IPV6" = auto ]; then
+    case "$helper_exec" in *--firewall-forward-ipv6-enabled*) FORWARD_IPV6=1 ;; *) FORWARD_IPV6=0 ;; esac
+fi
+[ "$FORWARD_IPV6" -eq 0 ] || [ "$FORWARD" -eq 1 ] || fail "IPv6 forwarding требует включённого FORWARD"
 
 for unit in socat-helper.service socat-firewall-rollback.service socat-firewall-rollback.timer socat-firewall-recover.service socat-nft-source-rollback.service socat-nft-source-rollback.timer; do
     [ -f "$PACKAGE_DIR/units/$unit" ] || fail "в пакете нет $unit"

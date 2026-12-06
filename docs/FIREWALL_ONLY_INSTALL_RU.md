@@ -8,7 +8,7 @@
 - Уже настроенная и работающая панель: `/usr/local/sbin/web-socat`, `/etc/web-socat/config.toml`, пользователь и группа `web-socat`, активный `web-socat.service`.
 - Установленный и активный `socat-helper.service`.
 - Источник `/etc/nftables/snb.nft` и `snb-nft.service`, который загружает этот файл.
-- До установки обследуйте nftables hooks и порядок KESL на целевом сервере. Установщик по умолчанию выключает FORWARD.
+- До установки обследуйте nftables hooks и порядок KESL на целевом сервере. Установщик сохраняет текущие параметры FORWARD из helper-службы; если они не заданы, FORWARD останется выключен.
 
 Пакет не разворачивает новую панель с нуля: пароли, TLS-сертификат, разрешённые сети и способ загрузки `/etc/nftables/snb.nft` остаются настройками целевого сервера. Отдельного бинарника только для firewall-раздела нет: обновляется общий `web-socat`, который обслуживает и остальные страницы панели.
 
@@ -32,13 +32,13 @@ sudo tar -xzf /tmp/<имя-пакета>.tar.gz -C /root/snb-firewall-package --
 sudo /root/snb-firewall-package/install-firewall-only-package.sh --dry-run
 ```
 
-После проверки hooks и приоритета на сервере установите пакет. Значение priority по умолчанию равно `20`; укажите `--priority N`, если аудит целевой машины требует другого значения.
+После проверки hooks и приоритета на сервере установите пакет. Значение priority по умолчанию равно `20`; укажите `--priority N`, если аудит целевой машины требует другого значения. Текущие настройки FORWARD сохраняются. Параметры можно явно заменить флагами `--enable-forward`/`--disable-forward` и `--enable-forward-ipv6`/`--disable-forward-ipv6`.
 
 ```sh
 sudo /root/snb-firewall-package/install-firewall-only-package.sh --priority 20
 ```
 
-Для подтверждённого IPv4-маршрутизатора добавьте `--enable-forward`. IPv6 forwarding требует обоих флагов:
+Для подтверждённого IPv4-маршрутизатора, где FORWARD сейчас выключен, добавьте `--enable-forward`. IPv6 forwarding требует включённого FORWARD:
 
 ```sh
 sudo /root/snb-firewall-package/install-firewall-only-package.sh --priority 20 --enable-forward --enable-forward-ipv6
