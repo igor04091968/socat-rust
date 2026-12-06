@@ -124,6 +124,8 @@ struct SourceRuleAddForm {
     #[serde(default)]
     output_interface: String,
     #[serde(default)]
+    owner_uid: String,
+    #[serde(default)]
     dnat: bool,
     #[serde(default)]
     dnat_address: String,
@@ -407,7 +409,17 @@ fn iptables_import_form(csrf: &str) -> String {
 
 fn page_body(status: &FirewallStatus, csrf: &str, can_edit: bool, flash_html: &str) -> String {
     if status.nft_source.revision.is_some() || status.nft_source.error.is_some() {
-        return nft_source_page_body(status, csrf, can_edit, flash_html, None);
+        let interfaces = system_interface_names();
+        let users = local_system_users();
+        return nft_source_page_body(
+            status,
+            csrf,
+            can_edit,
+            flash_html,
+            None,
+            &interfaces,
+            &users,
+        );
     }
     let confirmed = status.confirmed_revision.as_deref().unwrap_or("нет");
     let expected_revision = status.confirmed_revision.as_deref().unwrap_or("none");
@@ -573,6 +585,8 @@ fn nft_source_page_body(
     can_edit: bool,
     flash_html: &str,
     contents_override: Option<&str>,
+    interfaces: &[String],
+    users: &[(u32, String)],
 ) -> String {
     let source = &status.nft_source;
     let contents = contents_override.unwrap_or(&source.contents);
@@ -618,12 +632,21 @@ fn nft_source_page_body(
         } else {
             ""
         };
-        let interface_options = system_interface_names()
+        let interface_options = interfaces
             .iter()
             .map(|name| {
                 format!(
                     "<option value=\"{}\">{}</option>",
                     escape(name),
+                    escape(name)
+                )
+            })
+            .collect::<String>();
+        let owner_options = users
+            .iter()
+            .map(|(uid, name)| {
+                format!(
+                    "<option value=\"{uid}\">{} (UID {uid})</option>",
                     escape(name)
                 )
             })
@@ -640,6 +663,10 @@ fn nft_source_page_body(
 <div id=\"nft-rule-iif-fields\"><label for=\"nft-rule-iif\">Входящий интерфейс</label><select id=\"nft-rule-iif\" name=\"input_interface\"><option value=\"\">Любой интерфейс</option>{interfaces}</select></div>\
 <div id=\"nft-rule-oif-fields\"><label for=\"nft-rule-oif\">Исходящий интерфейс</label><select id=\"nft-rule-oif\" name=\"output_interface\"><option value=\"\">Любой интерфейс</option>{interfaces}</select></div>\
 <p id=\"nft-rule-interface-hint\" class=\"hint\">Список интерфейсов прочитан из системы при открытии страницы. Обновите страницу после изменения сетевых интерфейсов. Для DNAT в направлении forward ограничение по исходящему интерфейсу недоступно до маршрутизации.</p></fieldset>\
+<fieldset id=\"nft-rule-owner-fields\" class=\"nft-owner-fields\" hidden><legend>Владелец сокета (необязательно)</legend>\
+<label for=\"nft-rule-owner\">Локальный пользователь</label><select id=\"nft-rule-owner\" name=\"owner_uid\" disabled><option value=\"\">Любой пользователь</option>{owners}</select>\
+<p class=\"hint\">Условие nft <code>meta skuid</code> доступно только для исходящего трафика output. Пользователи загружаются из /etc/passwd при открытии страницы.</p></fieldset>\
+<script>(function(){{const direction=document.getElementById('nft-rule-direction');const fields=document.getElementById('nft-rule-owner-fields');const owner=document.getElementById('nft-rule-owner');if(!direction||!fields||!owner)return;const update=()=>{{const enabled=direction.value==='output';fields.hidden=!enabled;owner.disabled=!enabled}};direction.addEventListener('change',update);update()}})();</script>\
 <label for=\"nft-rule-protocol\">Протокол</label>\
 <input id=\"nft-rule-protocol\" name=\"protocol\" type=\"text\" list=\"nft-rule-protocols\" maxlength=\"32\" value=\"tcp\" placeholder=\"пусто — все протоколы\">\
 <datalist id=\"nft-rule-protocols\"><option value=\"tcp\"><option value=\"udp\"><option value=\"icmp\"><option value=\"gre\"></datalist>\
@@ -678,6 +705,7 @@ fn nft_source_page_body(
             revision = escape(source.revision.as_deref().unwrap_or_default()),
             contents = escape(contents),
             interfaces = interface_options,
+            owners = owner_options,
         )
     } else {
         "<p class=\"muted\">Редактирование доступно администраторам после чтения и файла, и активной таблицы.</p>".into()
@@ -742,6 +770,8 @@ fn nft_source_response(
     status: &FirewallStatus,
     contents_override: Option<&str>,
     flash_html: &str,
+    interfaces: &[String],
+    users: &[(u32, String)],
 ) -> Response {
     page(
         "Межсетевой экран",
@@ -754,6 +784,8 @@ fn nft_source_response(
                 role.at_least(Role::Admin),
                 flash_html,
                 contents_override,
+                interfaces,
+                users,
             )
         ),
     )
@@ -788,6 +820,8 @@ async fn source_add_rule(
             true,
         ));
     }
+    let interfaces = system_interface_names();
+    let users = local_system_users();
     match add_simple_nft_rule(
         &form.contents,
         &form.direction,
@@ -799,6 +833,9 @@ async fn source_add_rule(
         &form.destination_port,
         &form.input_interface,
         &form.output_interface,
+        &form.owner_uid,
+        &interfaces,
+        &users,
         form.dnat,
         &form.dnat_address,
         &form.dnat_port,
@@ -818,6 +855,8 @@ async fn source_add_rule(
                 &status,
                 Some(&contents),
                 &flash,
+                &interfaces,
+                &users,
             )
         }
         Err(error) => {
@@ -829,6 +868,8 @@ async fn source_add_rule(
                 &status,
                 Some(&form.contents),
                 &flash,
+                &interfaces,
+                &users,
             )
         }
     }
@@ -845,6 +886,9 @@ fn add_simple_nft_rule(
     destination_port: &str,
     input_interface: &str,
     output_interface: &str,
+    owner_uid: &str,
+    available_interfaces: &[String],
+    available_users: &[(u32, String)],
     dnat: bool,
     dnat_address: &str,
     dnat_port: &str,
@@ -861,6 +905,7 @@ fn add_simple_nft_rule(
         "forward" => ("filter_forward", "forward"),
         _ => return Err("неизвестное направление".into()),
     };
+    let owner_uid = normalize_owner_uid(direction, owner_uid, available_users)?;
     let protocol = protocol.trim().to_ascii_lowercase();
     if protocol.len() > 32
         || !protocol
@@ -932,11 +977,13 @@ fn add_simple_nft_rule(
             "в исходнике должна быть ровно одна цепочка ip snb {chain}"
         ));
     }
-    let interfaces = system_interface_names();
     let input_interface =
-        normalize_system_interface(input_interface, "входящий интерфейс", &interfaces)?;
-    let output_interface =
-        normalize_system_interface(output_interface, "исходящий интерфейс", &interfaces)?;
+        normalize_system_interface(input_interface, "входящий интерфейс", available_interfaces)?;
+    let output_interface = normalize_system_interface(
+        output_interface,
+        "исходящий интерфейс",
+        available_interfaces,
+    )?;
     match direction {
         "input" if output_interface.is_some() => {
             return Err("исходящий интерфейс нельзя задать для направления input".into());
@@ -969,12 +1016,14 @@ fn add_simple_nft_rule(
     }
     if direction == "output" {
         append_interface_match(&mut matches, "oifname", output_interface.as_deref());
+        append_owner_match(&mut matches, owner_uid);
     } else {
         append_interface_match(&mut matches, "iifname", input_interface.as_deref());
     }
     let mut filter_matches = String::new();
     append_interface_match(&mut filter_matches, "iifname", input_interface.as_deref());
     append_interface_match(&mut filter_matches, "oifname", output_interface.as_deref());
+    append_owner_match(&mut filter_matches, owner_uid);
     if !protocol.is_empty() {
         filter_matches.push_str(&format!(" ip protocol {protocol}"));
     }
@@ -1015,6 +1064,7 @@ fn add_simple_nft_rule(
     }
     append_interface_match(&mut snat_matches, "iifname", input_interface.as_deref());
     append_interface_match(&mut snat_matches, "oifname", output_interface.as_deref());
+    append_owner_match(&mut snat_matches, owner_uid);
     let rule = format!(
         "add rule ip snb {chain}{filter_matches} {verdict} comment \"SNB web {label} {comment}\""
     );
@@ -1093,6 +1143,66 @@ fn system_interface_names() -> Vec<String> {
     names.sort_unstable();
     names.dedup();
     names
+}
+
+fn local_system_users() -> Vec<(u32, String)> {
+    let Ok(contents) = std::fs::read_to_string("/etc/passwd") else {
+        return Vec::new();
+    };
+    let mut users = Vec::new();
+    for line in contents.lines() {
+        let fields = line.split(':').collect::<Vec<_>>();
+        if fields.len() != 7 {
+            continue;
+        }
+        let name = fields[0];
+        if name.is_empty()
+            || name.starts_with('+')
+            || name.starts_with('-')
+            || name.chars().any(char::is_control)
+        {
+            continue;
+        }
+        let Ok(uid) = fields[2].parse::<u32>() else {
+            continue;
+        };
+        if users.iter().any(|(existing_uid, _)| *existing_uid == uid) {
+            continue;
+        }
+        users.push((uid, name.to_owned()));
+    }
+    users.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
+    users
+}
+
+fn normalize_owner_uid(
+    direction: &str,
+    value: &str,
+    available_users: &[(u32, String)],
+) -> Result<Option<u32>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    if direction != "output" {
+        return Err("владельца сокета можно задать только для направления output".into());
+    }
+    let uid = value
+        .parse::<u32>()
+        .map_err(|_| "выберите пользователя из локального списка".to_owned())?;
+    if !available_users
+        .iter()
+        .any(|(available_uid, _)| *available_uid == uid)
+    {
+        return Err("пользователь больше не найден в /etc/passwd; обновите страницу".into());
+    }
+    Ok(Some(uid))
+}
+
+fn append_owner_match(expression: &mut String, owner_uid: Option<u32>) {
+    if let Some(uid) = owner_uid {
+        expression.push_str(&format!(" meta skuid {uid}"));
+    }
 }
 
 fn normalize_system_interface(
